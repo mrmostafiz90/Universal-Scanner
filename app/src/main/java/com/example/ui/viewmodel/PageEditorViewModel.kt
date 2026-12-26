@@ -61,6 +61,8 @@ class PageEditorViewModel(
     private var previewJob: Job? = null
     private var thumbJob: Job? = null
     private var loadedPageId: String? = null
+    private var rawCropperBitmap: Bitmap? = null
+    private var rawPreviewBitmap: Bitmap? = null
 
     fun onPagesUpdated(pageList: List<PageEntity>) {
         if (pageList.isEmpty()) return
@@ -83,6 +85,7 @@ class PageEditorViewModel(
 
     private fun loadPage(index: Int, page: PageEntity) {
         loadedPageId = page.id
+        rawPreviewBitmap = null
         val adj = runCatching { json.decodeFromString<ImageAdjustments>(page.adjustmentsJson) }
             .getOrDefault(ImageAdjustments())
         _uiState.update {
@@ -94,18 +97,38 @@ class PageEditorViewModel(
                 cropperSourceBitmap = null
             )
         }
-        loadCropperSource(page)
+        loadCropperSource(page, adj.rotationDegrees)
         renderPreview(page, adj, debounceMs = 0L)
         generateFilterStrip(page, adj)
     }
 
-    private fun loadCropperSource(page: PageEntity) {
+    private fun loadCropperSource(page: PageEntity, rotationDegrees: Int) {
+        rawCropperBitmap = null
         viewModelScope.launch(Dispatchers.IO) {
             val bmp = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 1400)
             if (loadedPageId == page.id) {
-                _uiState.update { it.copy(cropperSourceBitmap = bmp) }
+                rawCropperBitmap = bmp
+                val oriented = bmp?.let {
+                    withContext(Dispatchers.Default) {
+                        ImageProcessor.rotateBitmap(it, rotationDegrees, recycleInput = false)
+                    }
+                }
+                _uiState.update { it.copy(cropperSourceBitmap = oriented) }
             } else {
                 bmp?.recycle()
+            }
+        }
+    }
+
+    private fun updateCropperRotation(rotationDegrees: Int) {
+        val raw = rawCropperBitmap ?: return
+        val expectedPageId = loadedPageId
+        viewModelScope.launch(Dispatchers.Default) {
+            val oriented = ImageProcessor.rotateBitmap(raw, rotationDegrees, recycleInput = false)
+            if (loadedPageId == expectedPageId) {
+                _uiState.update { it.copy(cropperSourceBitmap = oriented) }
+            } else {
+                if (oriented !== raw) oriented.recycle()
             }
         }
     }
@@ -116,18 +139,22 @@ class PageEditorViewModel(
             if (debounceMs > 0L) delay(debounceMs)
             _uiState.update { it.copy(isProcessing = true) }
             val (procBmp, origBmp) = withContext(Dispatchers.Default) {
-                val raw = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 1400)
-                    ?: return@withContext null to null
+                val cached = if (loadedPageId == page.id) rawPreviewBitmap else null
+                val raw = cached ?: ImageProcessor.decodeSampledBitmap(page.originalImagePath, 1400)?.also { decoded ->
+                    if (loadedPageId == page.id) rawPreviewBitmap = decoded
+                } ?: return@withContext null to null
                 val processed = ImageProcessor.applyAdjustments(raw, adj, 1400)
                 // Match warp AND rotation so before/after hold compares pixel-for-pixel
                 val warpedOrig = if (adj.cropQuad.isFullFrame()) {
                     raw
                 } else {
-                    ImageProcessor.perspectiveWarp(raw, adj.cropQuad, 1400).also {
-                        if (it !== raw) raw.recycle()
-                    }
+                    ImageProcessor.perspectiveWarp(raw, adj.cropQuad, 1400)
                 }
-                val rotatedOrig = ImageProcessor.rotateBitmap(warpedOrig, adj.rotationDegrees, recycleInput = true)
+                val rotatedOrig = ImageProcessor.rotateBitmap(
+                    warpedOrig,
+                    adj.rotationDegrees,
+                    recycleInput = warpedOrig !== raw
+                )
                 processed to rotatedOrig
             }
             if (loadedPageId == page.id) {
@@ -138,9 +165,6 @@ class PageEditorViewModel(
                         isProcessing = false
                     )
                 }
-            } else {
-                procBmp?.recycle()
-                origBmp?.recycle()
             }
         }
     }
@@ -173,6 +197,9 @@ class PageEditorViewModel(
         val cropChanged = next.cropQuad != _uiState.value.workingAdjustments.cropQuad
         _uiState.update { it.copy(workingAdjustments = next, isDirty = true) }
         renderPreview(page, next, debounceMs = debounceMs)
+        if (rotationChanged) {
+            updateCropperRotation(next.rotationDegrees)
+        }
         if (rotationChanged || cropChanged) {
             generateFilterStrip(page, next)
         }
@@ -191,12 +218,19 @@ class PageEditorViewModel(
         updateAdjustments(page, debounceMs = 0L) { it.copy(cropQuad = ordered) }
     }
 
-    fun autoDetectCrop(page: PageEntity) {
+    fun autoDetectCrop(page: PageEntity, notFoundMessage: String? = null) {
         viewModelScope.launch(Dispatchers.Default) {
             val raw = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 900) ?: return@launch
-            val detected = DocumentEdgeDetector.detectFromBitmap(raw, targetWidth = 280).quad
+            val res = DocumentEdgeDetector.detectFromBitmap(raw, targetWidth = 280)
             raw.recycle()
-            updateAdjustments(page, debounceMs = 0L) { it.copy(cropQuad = detected) }
+            if (res.isDocumentDetected) {
+                updateAdjustments(page, debounceMs = 0L) { it.copy(cropQuad = res.quad) }
+            } else {
+                updateAdjustments(page, debounceMs = 0L) { it.copy(cropQuad = CropQuad()) }
+                if (!notFoundMessage.isNullOrBlank()) {
+                    _uiState.update { it.copy(message = notFoundMessage) }
+                }
+            }
         }
     }
 

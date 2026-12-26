@@ -81,6 +81,7 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -91,6 +92,7 @@ import com.example.data.model.CropQuad
 import com.example.data.model.FilterType
 import com.example.data.model.NormalizedPoint
 import com.example.localization.LocalStrings
+import com.example.scanner.DocumentEdgeDetector
 import com.example.ui.components.PdfExportConfigDialog
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.PageEditorViewModel
@@ -203,11 +205,16 @@ fun PageEditorScreen(
                 if (uiState.isCropMode && currentPage != null) {
                     val cropBmp = uiState.cropperSourceBitmap
                     if (cropBmp != null) {
+                        val rot = uiState.workingAdjustments.rotationDegrees
+                        val displayQuad = remember(uiState.workingAdjustments.cropQuad, rot) {
+                            DocumentEdgeDetector.rotateQuadCw(uiState.workingAdjustments.cropQuad, rot)
+                        }
                         InteractiveCornerCropper(
                             bitmap = cropBmp,
-                            quad = uiState.workingAdjustments.cropQuad,
-                            onQuadChanged = { nextQuad ->
-                                vm.setCropQuad(currentPage, nextQuad)
+                            quad = displayQuad,
+                            onQuadChanged = { nextDisplayQuad ->
+                                val origSpace = DocumentEdgeDetector.rotateQuadCcw(nextDisplayQuad, rot)
+                                vm.setCropQuad(currentPage, origSpace)
                             }
                         )
                     } else {
@@ -330,7 +337,9 @@ fun PageEditorScreen(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceEvenly
                             ) {
-                                TextButton(onClick = { currentPage?.let { vm.autoDetectCrop(it) } }) {
+                                TextButton(onClick = {
+                                    currentPage?.let { vm.autoDetectCrop(it, strings.scanAlignDoc) }
+                                }) {
                                     Text(strings.editorAutoCrop)
                                 }
                                 TextButton(onClick = { currentPage?.let { vm.setCropQuad(it, CropQuad()) } }) {
@@ -567,9 +576,26 @@ private fun InteractiveCornerCropper(
     quad: CropQuad,
     onQuadChanged: (CropQuad) -> Unit
 ) {
+    val density = LocalDensity.current
+    val hitRadiusPx = with(density) { 44.dp.toPx() }
+    val borderWidthPx = with(density) { 2.5.dp.toPx() }
+    val gridWidthPx = with(density) { 1.dp.toPx() }
+    val edgePillHalfLenPx = with(density) { 12.dp.toPx() }
+    val edgePillWidthPx = with(density) { 4.dp.toPx() }
+    val handleOuterPx = with(density) { 12.dp.toPx() }
+    val handleInnerPx = with(density) { 8.dp.toPx() }
+    val handleActiveOuterPx = with(density) { 15.dp.toPx() }
+    val handleActiveInnerPx = with(density) { 10.dp.toPx() }
+    val loupeRadiusPx = with(density) { 44.dp.toPx() }
+    val loupeOffsetPx = with(density) { 38.dp.toPx() }
+    val crosshairHalfPx = with(density) { 10.dp.toPx() }
+
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     var activeHandle by remember { mutableIntStateOf(-1) } // 0..3 corners, 4..7 edge midpoints (T,R,B,L)
-    var workingQuad by remember(quad) { mutableStateOf(quad) }
+    var workingQuad by remember { mutableStateOf(quad) }
+    LaunchedEffect(quad) {
+        if (activeHandle < 0) workingQuad = quad
+    }
     val latestQuad by rememberUpdatedState(workingQuad)
     val latestOnChanged by rememberUpdatedState(onQuadChanged)
 
@@ -604,13 +630,13 @@ private fun InteractiveCornerCropper(
                                 val bl = Offset(q.bottomLeft.x * w, q.bottomLeft.y * h)
                                 val handles = listOf(
                                     tl, tr, br, bl,
-                                    Offset((tl.x + tr.x) / 2f, (tl.y + tr.y) / 2f), // top edge
-                                    Offset((tr.x + br.x) / 2f, (tr.y + br.y) / 2f), // right edge
-                                    Offset((br.x + bl.x) / 2f, (br.y + bl.y) / 2f), // bottom edge
-                                    Offset((bl.x + tl.x) / 2f, (bl.y + tl.y) / 2f)  // left edge
+                                    Offset((tl.x + tr.x) / 2f, (tl.y + tr.y) / 2f),
+                                    Offset((tr.x + br.x) / 2f, (tr.y + br.y) / 2f),
+                                    Offset((br.x + bl.x) / 2f, (br.y + bl.y) / 2f),
+                                    Offset((bl.x + tl.x) / 2f, (bl.y + tl.y) / 2f)
                                 )
                                 var bestIdx = -1
-                                var bestDist = 140f
+                                var bestDist = hitRadiusPx
                                 handles.forEachIndexed { idx, p ->
                                     val d = hypot((p.x - start.x).toDouble(), (p.y - start.y).toDouble()).toFloat()
                                     if (d < bestDist) {
@@ -627,30 +653,67 @@ private fun InteractiveCornerCropper(
                                 val dx = dragAmount.x / size.width.toFloat()
                                 val dy = dragAmount.y / size.height.toFloat()
                                 val q = latestQuad
-                                fun clamp(p: NormalizedPoint): NormalizedPoint =
-                                    NormalizedPoint(p.x.coerceIn(0f, 1f), p.y.coerceIn(0f, 1f))
-                                workingQuad = when (idx) {
-                                    0 -> q.copy(topLeft = clamp(NormalizedPoint(q.topLeft.x + dx, q.topLeft.y + dy)))
-                                    1 -> q.copy(topRight = clamp(NormalizedPoint(q.topRight.x + dx, q.topRight.y + dy)))
-                                    2 -> q.copy(bottomRight = clamp(NormalizedPoint(q.bottomRight.x + dx, q.bottomRight.y + dy)))
-                                    3 -> q.copy(bottomLeft = clamp(NormalizedPoint(q.bottomLeft.x + dx, q.bottomLeft.y + dy)))
-                                    4 -> q.copy(
-                                        topLeft = clamp(NormalizedPoint(q.topLeft.x, q.topLeft.y + dy)),
-                                        topRight = clamp(NormalizedPoint(q.topRight.x, q.topRight.y + dy))
+                                val minGap = 0.08f
+                                fun clampPt(x: Float, y: Float) = NormalizedPoint(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
+                                val candidate = when (idx) {
+                                    0 -> q.copy(
+                                        topLeft = clampPt(
+                                            (q.topLeft.x + dx).coerceAtMost(q.topRight.x - minGap),
+                                            (q.topLeft.y + dy).coerceAtMost(q.bottomLeft.y - minGap)
+                                        )
                                     )
-                                    5 -> q.copy(
-                                        topRight = clamp(NormalizedPoint(q.topRight.x + dx, q.topRight.y)),
-                                        bottomRight = clamp(NormalizedPoint(q.bottomRight.x + dx, q.bottomRight.y))
+                                    1 -> q.copy(
+                                        topRight = clampPt(
+                                            (q.topRight.x + dx).coerceAtLeast(q.topLeft.x + minGap),
+                                            (q.topRight.y + dy).coerceAtMost(q.bottomRight.y - minGap)
+                                        )
                                     )
-                                    6 -> q.copy(
-                                        bottomLeft = clamp(NormalizedPoint(q.bottomLeft.x, q.bottomLeft.y + dy)),
-                                        bottomRight = clamp(NormalizedPoint(q.bottomRight.x, q.bottomRight.y + dy))
+                                    2 -> q.copy(
+                                        bottomRight = clampPt(
+                                            (q.bottomRight.x + dx).coerceAtLeast(q.bottomLeft.x + minGap),
+                                            (q.bottomRight.y + dy).coerceAtLeast(q.topRight.y + minGap)
+                                        )
                                     )
-                                    else -> q.copy(
-                                        topLeft = clamp(NormalizedPoint(q.topLeft.x + dx, q.topLeft.y)),
-                                        bottomLeft = clamp(NormalizedPoint(q.bottomLeft.x + dx, q.bottomLeft.y))
+                                    3 -> q.copy(
+                                        bottomLeft = clampPt(
+                                            (q.bottomLeft.x + dx).coerceAtMost(q.bottomRight.x - minGap),
+                                            (q.bottomLeft.y + dy).coerceAtLeast(q.topLeft.y + minGap)
+                                        )
                                     )
+                                    4 -> {
+                                        val maxDy = minOf(q.bottomLeft.y - q.topLeft.y, q.bottomRight.y - q.topRight.y) - minGap
+                                        val sdy = dy.coerceAtMost(maxDy.coerceAtLeast(0f))
+                                        q.copy(
+                                            topLeft = clampPt(q.topLeft.x, q.topLeft.y + sdy),
+                                            topRight = clampPt(q.topRight.x, q.topRight.y + sdy)
+                                        )
+                                    }
+                                    5 -> {
+                                        val minDx = maxOf(q.topLeft.x - q.topRight.x, q.bottomLeft.x - q.bottomRight.x) + minGap
+                                        val sdx = dx.coerceAtLeast(minDx.coerceAtMost(0f))
+                                        q.copy(
+                                            topRight = clampPt(q.topRight.x + sdx, q.topRight.y),
+                                            bottomRight = clampPt(q.bottomRight.x + sdx, q.bottomRight.y)
+                                        )
+                                    }
+                                    6 -> {
+                                        val minDy = maxOf(q.topLeft.y - q.bottomLeft.y, q.topRight.y - q.bottomRight.y) + minGap
+                                        val sdy = dy.coerceAtLeast(minDy.coerceAtMost(0f))
+                                        q.copy(
+                                            bottomLeft = clampPt(q.bottomLeft.x, q.bottomLeft.y + sdy),
+                                            bottomRight = clampPt(q.bottomRight.x, q.bottomRight.y + sdy)
+                                        )
+                                    }
+                                    else -> {
+                                        val maxDx = minOf(q.topRight.x - q.topLeft.x, q.bottomRight.x - q.bottomLeft.x) - minGap
+                                        val sdx = dx.coerceAtMost(maxDx.coerceAtLeast(0f))
+                                        q.copy(
+                                            topLeft = clampPt(q.topLeft.x + sdx, q.topLeft.y),
+                                            bottomLeft = clampPt(q.bottomLeft.x + sdx, q.bottomLeft.y)
+                                        )
+                                    }
                                 }
+                                workingQuad = candidate
                             },
                             onDragEnd = {
                                 if (activeHandle >= 0) {
@@ -671,7 +734,6 @@ private fun InteractiveCornerCropper(
                 val br = Offset(workingQuad.bottomRight.x * w, workingQuad.bottomRight.y * h)
                 val bl = Offset(workingQuad.bottomLeft.x * w, workingQuad.bottomLeft.y * h)
 
-                // Exterior scrim
                 val scrimPath = Path().apply {
                     fillType = PathFillType.EvenOdd
                     addRect(Rect(0f, 0f, w, h))
@@ -679,22 +741,19 @@ private fun InteractiveCornerCropper(
                 }
                 drawPath(scrimPath, color = Color.Black.copy(alpha = 0.48f))
 
-                // Rule-of-thirds interior perspective grid
                 fun lerp(a: Offset, b: Offset, t: Float) = Offset(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
                 val gridCol = Color.White.copy(alpha = 0.35f)
                 for (i in 1..2) {
                     val t = i / 3f
-                    drawLine(gridCol, lerp(tl, tr, t), lerp(bl, br, t), strokeWidth = 1.4f)
-                    drawLine(gridCol, lerp(tl, bl, t), lerp(tr, br, t), strokeWidth = 1.4f)
+                    drawLine(gridCol, lerp(tl, tr, t), lerp(bl, br, t), strokeWidth = gridWidthPx)
+                    drawLine(gridCol, lerp(tl, bl, t), lerp(tr, br, t), strokeWidth = gridWidthPx)
                 }
 
-                // Crop border outline
                 val borderPath = Path().apply {
                     moveTo(tl.x, tl.y); lineTo(tr.x, tr.y); lineTo(br.x, br.y); lineTo(bl.x, bl.y); close()
                 }
-                drawPath(borderPath, color = Color(0xFF2DD4BF), style = Stroke(width = 4.5f))
+                drawPath(borderPath, color = Color(0xFF2DD4BF), style = Stroke(width = borderWidthPx))
 
-                // Edge midpoint handles (subtle pill bars)
                 val edgeMids = listOf(
                     Triple(lerp(tl, tr, 0.5f), tl, tr),
                     Triple(lerp(tr, br, 0.5f), tr, br),
@@ -703,25 +762,23 @@ private fun InteractiveCornerCropper(
                 )
                 edgeMids.forEachIndexed { i, (mid, p1, p2) ->
                     val segLen = hypot((p2.x - p1.x).toDouble(), (p2.y - p1.y).toDouble()).toFloat().coerceAtLeast(1f)
-                    val ux = (p2.x - p1.x) / segLen * 18f
-                    val uy = (p2.y - p1.y) / segLen * 18f
+                    val ux = (p2.x - p1.x) / segLen * edgePillHalfLenPx
+                    val uy = (p2.y - p1.y) / segLen * edgePillHalfLenPx
                     val c = if (activeHandle == i + 4) Color(0xFFFDE047) else Color.White
-                    drawLine(c, Offset(mid.x - ux, mid.y - uy), Offset(mid.x + ux, mid.y + uy), strokeWidth = 8f, cap = StrokeCap.Round)
+                    drawLine(c, Offset(mid.x - ux, mid.y - uy), Offset(mid.x + ux, mid.y + uy), strokeWidth = edgePillWidthPx, cap = StrokeCap.Round)
                 }
 
-                // Corner handles
                 val corners = listOf(tl, tr, br, bl)
                 corners.forEachIndexed { idx, pt ->
                     val isActive = idx == activeHandle
-                    drawCircle(color = Color.White, radius = if (isActive) 22f else 17f, center = pt)
+                    drawCircle(color = Color.White, radius = if (isActive) handleActiveOuterPx else handleOuterPx, center = pt)
                     drawCircle(
                         color = if (isActive) Color(0xFF0D9488) else Color(0xFF0F766E),
-                        radius = if (isActive) 16f else 12f,
+                        radius = if (isActive) handleActiveInnerPx else handleInnerPx,
                         center = pt
                     )
                 }
 
-                // Real-time 2.5x Magnifier Loupe when dragging a corner handle
                 if (activeHandle in 0..3) {
                     val normPt = when (activeHandle) {
                         0 -> workingQuad.topLeft
@@ -730,14 +787,17 @@ private fun InteractiveCornerCropper(
                         else -> workingQuad.bottomLeft
                     }
                     val targetPx = corners[activeHandle]
-                    val loupeRadius = 74f
                     val loupeCenter = Offset(
-                        x = targetPx.x.coerceIn(loupeRadius + 8f, (w - loupeRadius - 8f).coerceAtLeast(loupeRadius + 8f)),
-                        y = if (targetPx.y > h * 0.35f) targetPx.y - loupeRadius - 64f else targetPx.y + loupeRadius + 64f
+                        x = targetPx.x.coerceIn(loupeRadiusPx + 8f, (w - loupeRadiusPx - 8f).coerceAtLeast(loupeRadiusPx + 8f)),
+                        y = if (targetPx.y > h * 0.35f) {
+                            (targetPx.y - loupeRadiusPx - loupeOffsetPx).coerceAtLeast(loupeRadiusPx + 4f)
+                        } else {
+                            (targetPx.y + loupeRadiusPx + loupeOffsetPx).coerceAtMost((h - loupeRadiusPx - 4f).coerceAtLeast(loupeRadiusPx + 4f))
+                        }
                     )
 
-                    val cropRadiusSrcX = (bitmap.width * 0.08f).roundToInt().coerceIn(20, bitmap.width / 2)
-                    val cropRadiusSrcY = (bitmap.height * 0.08f).roundToInt().coerceIn(20, bitmap.height / 2)
+                    val cropRadiusSrcX = (bitmap.width * 0.08f).roundToInt().coerceIn(20, (bitmap.width / 2).coerceAtLeast(20))
+                    val cropRadiusSrcY = (bitmap.height * 0.08f).roundToInt().coerceIn(20, (bitmap.height / 2).coerceAtLeast(20))
                     val srcCx = (normPt.x * bitmap.width).roundToInt()
                     val srcCy = (normPt.y * bitmap.height).roundToInt()
                     val sx = (srcCx - cropRadiusSrcX).coerceIn(0, (bitmap.width - 1).coerceAtLeast(0))
@@ -746,31 +806,30 @@ private fun InteractiveCornerCropper(
                     val sh = (cropRadiusSrcY * 2).coerceAtMost(bitmap.height - sy).coerceAtLeast(1)
 
                     val circleClip = Path().apply {
-                        addOval(Rect(loupeCenter.x - loupeRadius, loupeCenter.y - loupeRadius, loupeCenter.x + loupeRadius, loupeCenter.y + loupeRadius))
+                        addOval(Rect(loupeCenter.x - loupeRadiusPx, loupeCenter.y - loupeRadiusPx, loupeCenter.x + loupeRadiusPx, loupeCenter.y + loupeRadiusPx))
                     }
                     clipPath(circleClip) {
                         drawImage(
                             image = imageBitmap,
                             srcOffset = IntOffset(sx, sy),
                             srcSize = IntSize(sw, sh),
-                            dstOffset = IntOffset((loupeCenter.x - loupeRadius).roundToInt(), (loupeCenter.y - loupeRadius).roundToInt()),
-                            dstSize = IntSize((loupeRadius * 2).roundToInt(), (loupeRadius * 2).roundToInt())
+                            dstOffset = IntOffset((loupeCenter.x - loupeRadiusPx).roundToInt(), (loupeCenter.y - loupeRadiusPx).roundToInt()),
+                            dstSize = IntSize((loupeRadiusPx * 2).roundToInt(), (loupeRadiusPx * 2).roundToInt())
                         )
                     }
-                    drawCircle(color = Color.White, radius = loupeRadius, center = loupeCenter, style = Stroke(width = 5f))
-                    drawCircle(color = Color(0xFF0F766E), radius = loupeRadius + 2f, center = loupeCenter, style = Stroke(width = 2f))
-                    // Precision crosshair inside loupe
+                    drawCircle(color = Color.White, radius = loupeRadiusPx, center = loupeCenter, style = Stroke(width = borderWidthPx))
+                    drawCircle(color = Color(0xFF0F766E), radius = loupeRadiusPx + 2f, center = loupeCenter, style = Stroke(width = gridWidthPx))
                     drawLine(
                         Color(0xFF2DD4BF),
-                        Offset(loupeCenter.x - 18f, loupeCenter.y),
-                        Offset(loupeCenter.x + 18f, loupeCenter.y),
-                        strokeWidth = 2.5f
+                        Offset(loupeCenter.x - crosshairHalfPx, loupeCenter.y),
+                        Offset(loupeCenter.x + crosshairHalfPx, loupeCenter.y),
+                        strokeWidth = gridWidthPx * 1.8f
                     )
                     drawLine(
                         Color(0xFF2DD4BF),
-                        Offset(loupeCenter.x, loupeCenter.y - 18f),
-                        Offset(loupeCenter.x, loupeCenter.y + 18f),
-                        strokeWidth = 2.5f
+                        Offset(loupeCenter.x, loupeCenter.y - crosshairHalfPx),
+                        Offset(loupeCenter.x, loupeCenter.y + crosshairHalfPx),
+                        strokeWidth = gridWidthPx * 1.8f
                     )
                 }
             }

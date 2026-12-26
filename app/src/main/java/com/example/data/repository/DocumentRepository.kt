@@ -16,6 +16,7 @@ import com.example.data.local.PageDao
 import com.example.data.local.PageEntity
 import com.example.data.local.SignatureDao
 import com.example.data.local.SignatureEntity
+import com.example.data.model.CropQuad
 import com.example.data.model.ImageAdjustments
 import com.example.data.model.PdfExportOptions
 import com.example.pdf.PageInput
@@ -102,7 +103,8 @@ class DocumentRepository(
                 val bmp = ImageProcessor.decodeSampledBitmap(origDest.absolutePath, 2400)
                     ?: error("Failed to decode image")
                 val detectedQuad = if (autoCrop) {
-                    DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 280).quad
+                    val edgeRes = DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 280)
+                    if (edgeRes.isDocumentDetected) edgeRes.quad else CropQuad()
                 } else {
                     defaultAdjustments.cropQuad
                 }
@@ -165,27 +167,34 @@ class DocumentRepository(
         encryptLocal: Boolean = false
     ): Result<DocumentEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            val tempFiles = uris.mapNotNull { uri ->
-                val f = storage.newTempCameraFile()
-                val ok = runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(f).use { output -> input.copyTo(output) }
+            val tempFiles = mutableListOf<File>()
+            try {
+                uris.forEach { uri ->
+                    val f = storage.newTempCameraFile()
+                    val ok = runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(f).use { output -> input.copyTo(output) }
+                        }
+                    }.isSuccess
+                    if (ok && f.exists() && f.length() > 0) {
+                        tempFiles.add(f)
+                    } else {
+                        storage.secureDeleteFile(f)
                     }
-                }.isSuccess
-                if (ok && f.exists() && f.length() > 0) f else null
+                }
+                require(tempFiles.isNotEmpty()) { "No readable images selected" }
+                createDocumentFromCapturedImages(
+                    title = title,
+                    sourceFiles = tempFiles,
+                    defaultAdjustments = defaultAdjustments,
+                    autoCrop = autoCrop,
+                    exportOptions = exportOptions,
+                    folderId = folderId,
+                    encryptLocal = encryptLocal
+                ).getOrThrow()
+            } finally {
+                tempFiles.forEach { storage.secureDeleteFile(it) }
             }
-            require(tempFiles.isNotEmpty()) { "No readable images selected" }
-            val result = createDocumentFromCapturedImages(
-                title = title,
-                sourceFiles = tempFiles,
-                defaultAdjustments = defaultAdjustments,
-                autoCrop = autoCrop,
-                exportOptions = exportOptions,
-                folderId = folderId,
-                encryptLocal = encryptLocal
-            )
-            tempFiles.forEach { storage.secureDeleteFile(it) }
-            result.getOrThrow()
         }
     }
 
@@ -197,49 +206,54 @@ class DocumentRepository(
         runCatching {
             val docId = UUID.randomUUID().toString()
             val pdfFile = storage.newPdfFile(docId)
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(pdfFile).use { output -> input.copyTo(output) }
-            } ?: error("Unable to open PDF")
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(pdfFile).use { output -> input.copyTo(output) }
+                } ?: error("Unable to open PDF")
 
-            val pageImages = pdfEngine.importExternalPdfToImages(uri, docId).getOrThrow()
-            val pages = pageImages.mapIndexed { idx, imgFile ->
-                val pageId = UUID.randomUUID().toString()
-                val procFile = storage.newProcessedPageFile(docId, pageId)
-                imgFile.copyTo(procFile, overwrite = true)
-                val bmp = ImageProcessor.decodeSampledBitmap(procFile.absolutePath, 1600)
-                val thumbPath = bmp?.let {
-                    val t = storage.saveThumbnail(it, pageId)
-                    val w = it.width; val h = it.height
-                    it.recycle()
-                    Triple(t.absolutePath, w, h)
-                } ?: Triple(procFile.absolutePath, 1000, 1400)
+                val pageImages = pdfEngine.importExternalPdfFileToImages(pdfFile, docId).getOrThrow()
+                val pages = pageImages.mapIndexed { idx, imgFile ->
+                    val pageId = UUID.randomUUID().toString()
+                    val procFile = storage.newProcessedPageFile(docId, pageId)
+                    imgFile.copyTo(procFile, overwrite = true)
+                    val bmp = ImageProcessor.decodeSampledBitmap(procFile.absolutePath, 1600)
+                    val thumbPath = bmp?.let {
+                        val t = storage.saveThumbnail(it, pageId)
+                        val w = it.width; val h = it.height
+                        it.recycle()
+                        Triple(t.absolutePath, w, h)
+                    } ?: Triple(procFile.absolutePath, 1000, 1400)
 
-                PageEntity(
-                    id = pageId,
-                    documentId = docId,
-                    pageIndex = idx,
-                    originalImagePath = imgFile.absolutePath,
-                    processedImagePath = procFile.absolutePath,
-                    thumbnailPath = thumbPath.first,
-                    adjustmentsJson = json.encodeToString(ImageAdjustments()),
-                    widthPx = thumbPath.second,
-                    heightPx = thumbPath.third
+                    PageEntity(
+                        id = pageId,
+                        documentId = docId,
+                        pageIndex = idx,
+                        originalImagePath = imgFile.absolutePath,
+                        processedImagePath = procFile.absolutePath,
+                        thumbnailPath = thumbPath.first,
+                        adjustmentsJson = json.encodeToString(ImageAdjustments()),
+                        widthPx = thumbPath.second,
+                        heightPx = thumbPath.third
+                    )
+                }
+
+                val doc = DocumentEntity(
+                    id = docId,
+                    title = title,
+                    folderId = folderId,
+                    pageCount = pages.size,
+                    totalSizeBytes = pdfFile.length(),
+                    thumbnailPath = pages.firstOrNull()?.thumbnailPath,
+                    pdfPath = pdfFile.absolutePath
                 )
+                documentDao.upsertDocument(doc)
+                pageDao.upsertPages(pages)
+                logActivity(docId, title, "PDF_EXPORTED")
+                doc
+            } catch (e: Exception) {
+                storage.deleteDocumentFiles(docId)
+                throw e
             }
-
-            val doc = DocumentEntity(
-                id = docId,
-                title = title,
-                folderId = folderId,
-                pageCount = pages.size,
-                totalSizeBytes = pdfFile.length(),
-                thumbnailPath = pages.firstOrNull()?.thumbnailPath,
-                pdfPath = pdfFile.absolutePath
-            )
-            documentDao.upsertDocument(doc)
-            pageDao.upsertPages(pages)
-            logActivity(docId, title, "PDF_EXPORTED")
-            doc
         }
     }
 
@@ -278,7 +292,8 @@ class DocumentRepository(
         docId: String,
         newImageFiles: List<File>,
         defaultAdjustments: ImageAdjustments,
-        autoCrop: Boolean
+        autoCrop: Boolean,
+        exportOptions: PdfExportOptions = PdfExportOptions(searchableOcr = true)
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val existing = pageDao.getPagesForDocumentOnce(docId)
@@ -294,7 +309,8 @@ class DocumentRepository(
                 val bmp = ImageProcessor.decodeSampledBitmap(origDest.absolutePath, 2400)
                     ?: error("Invalid image")
                 val quad = if (autoCrop) {
-                    DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 280).quad
+                    val edgeRes = DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 280)
+                    if (edgeRes.isDocumentDetected) edgeRes.quad else CropQuad()
                 } else {
                     defaultAdjustments.cropQuad
                 }
@@ -321,12 +337,27 @@ class DocumentRepository(
                 bmp.recycle()
             }
             pageDao.upsertPages(added)
-            rebuildPdfForDocument(docId, PdfExportOptions())
+            val existingDoc = documentDao.getDocumentById(docId)
+            val effectiveOptions = exportOptions.copy(title = exportOptions.title.ifBlank { existingDoc?.title ?: "Scan" })
+            if (existingDoc?.isPdfPasswordProtected != true) {
+                rebuildPdfForDocument(docId, effectiveOptions).getOrThrow()
+            } else {
+                val total = existing.size + added.size
+                documentDao.updateDocument(
+                    existingDoc.copy(
+                        pageCount = total,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
             Unit
         }
     }
 
-    suspend fun deletePageFromDocument(page: PageEntity): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun deletePageFromDocument(
+        page: PageEntity,
+        exportOptions: PdfExportOptions = PdfExportOptions(searchableOcr = true)
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             pageDao.deletePageById(page.id)
             storage.secureDeleteFile(File(page.originalImagePath))
@@ -336,13 +367,28 @@ class DocumentRepository(
             val remaining = pageDao.getPagesForDocumentOnce(page.documentId)
             val reindexed = remaining.mapIndexed { idx, p -> p.copy(pageIndex = idx) }
             pageDao.upsertPages(reindexed)
+            val doc = documentDao.getDocumentById(page.documentId)
             if (reindexed.isNotEmpty()) {
-                val doc = documentDao.getDocumentById(page.documentId)
+                val combinedOcr = reindexed.joinToString("\n\n") { it.ocrText }.trim()
                 if (doc != null) {
-                    val combinedOcr = reindexed.joinToString("\n\n") { it.ocrText }.trim()
                     documentDao.updateDocument(doc.copy(ocrSummaryText = combinedOcr, updatedAt = System.currentTimeMillis()))
                 }
-                rebuildPdfForDocument(page.documentId, PdfExportOptions())
+                if (doc?.isPdfPasswordProtected != true) {
+                    val effectiveOptions = exportOptions.copy(title = exportOptions.title.ifBlank { doc?.title ?: "Scan" })
+                    rebuildPdfForDocument(page.documentId, effectiveOptions).getOrThrow()
+                }
+            } else if (doc != null) {
+                doc.pdfPath?.let { storage.secureDeleteFile(File(it)) }
+                documentDao.updateDocument(
+                    doc.copy(
+                        pageCount = 0,
+                        totalSizeBytes = 0L,
+                        thumbnailPath = null,
+                        ocrSummaryText = "",
+                        isPdfPasswordProtected = false,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
             }
             Unit
         }
@@ -351,6 +397,17 @@ class DocumentRepository(
     suspend fun reorderPages(docId: String, orderedPages: List<PageEntity>) = withContext(Dispatchers.IO) {
         val reindexed = orderedPages.mapIndexed { idx, p -> p.copy(pageIndex = idx) }
         pageDao.upsertPages(reindexed)
+        val doc = documentDao.getDocumentById(docId)
+        if (doc != null) {
+            val combinedOcr = reindexed.joinToString("\n\n") { it.ocrText }.trim()
+            documentDao.updateDocument(
+                doc.copy(
+                    thumbnailPath = reindexed.firstOrNull()?.thumbnailPath ?: doc.thumbnailPath,
+                    ocrSummaryText = combinedOcr,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     suspend fun rebuildPdfForDocument(
@@ -480,12 +537,17 @@ class DocumentRepository(
         title: String,
         pdfFile: File,
         folderId: String? = null,
-        isPasswordProtected: Boolean = false
+        isPasswordProtected: Boolean = false,
+        fallbackPageCount: Int = 0
     ): DocumentEntity = withContext(Dispatchers.IO) {
         val docId = UUID.randomUUID().toString()
         val destPdf = storage.newPdfFile(docId)
         pdfFile.copyTo(destPdf, overwrite = true)
-        val importedImages = pdfEngine.importExternalPdfToImages(Uri.fromFile(destPdf), docId).getOrDefault(emptyList())
+        val importedImages = if (isPasswordProtected) {
+            emptyList()
+        } else {
+            pdfEngine.importExternalPdfFileToImages(destPdf, docId).getOrDefault(emptyList())
+        }
         val pages = importedImages.mapIndexed { idx, imgFile ->
             val pageId = UUID.randomUUID().toString()
             val proc = storage.newProcessedPageFile(docId, pageId)
@@ -509,18 +571,23 @@ class DocumentRepository(
                 heightPx = thumb.third
             )
         }
+        val resolvedPageCount = when {
+            pages.isNotEmpty() -> pages.size
+            !isPasswordProtected -> pdfEngine.getPdfPageCount(destPdf).coerceAtLeast(fallbackPageCount)
+            else -> fallbackPageCount.coerceAtLeast(1)
+        }
         val doc = DocumentEntity(
             id = docId,
             title = title,
             folderId = folderId,
-            pageCount = pages.size.coerceAtLeast(pdfEngine.getPdfPageCount(destPdf)),
+            pageCount = resolvedPageCount,
             totalSizeBytes = destPdf.length(),
             thumbnailPath = pages.firstOrNull()?.thumbnailPath,
             pdfPath = destPdf.absolutePath,
             isPdfPasswordProtected = isPasswordProtected
         )
         documentDao.upsertDocument(doc)
-        pageDao.upsertPages(pages)
+        if (pages.isNotEmpty()) pageDao.upsertPages(pages)
         logActivity(docId, title, "PDF_EXPORTED")
         doc
     }

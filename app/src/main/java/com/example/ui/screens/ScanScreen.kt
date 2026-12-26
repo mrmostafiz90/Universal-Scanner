@@ -8,6 +8,7 @@ import android.util.Size
 import android.view.Display
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -110,6 +111,8 @@ import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.hypot
 import kotlin.math.max
 
 private const val REQUIRED_STABLE_FRAMES = 6
@@ -125,6 +128,7 @@ fun ScanScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val mainUiState by viewModel.uiState.collectAsStateWithLifecycle()
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
     BackHandler(onBack = onBack)
@@ -152,10 +156,17 @@ fun ScanScreen(
     var hasFlashUnit by remember { mutableStateOf(true) }
     var showGrid by remember { mutableStateOf(true) }
     var autoCaptureEnabled by remember(settings.autoCapture) { mutableStateOf(settings.autoCapture) }
+    val autoCaptureFlag = remember { AtomicBoolean(autoCaptureEnabled) }
+    LaunchedEffect(autoCaptureEnabled) { autoCaptureFlag.set(autoCaptureEnabled) }
+
     var selectedResolution by remember(settings.cameraResolution) { mutableStateOf(settings.cameraResolution) }
     var resMenuOpen by remember { mutableStateOf(false) }
     var cameraUnavailable by remember { mutableStateOf(false) }
     var isCapturing by remember { mutableStateOf(false) }
+    var isFinishing by remember { mutableStateOf(false) }
+    LaunchedEffect(mainUiState.isBusy) {
+        if (!mainUiState.isBusy) isFinishing = false
+    }
     var showShutterFlash by remember { mutableStateOf(false) }
     var focusTapPoint by remember { mutableStateOf<Offset?>(null) }
 
@@ -165,21 +176,36 @@ fun ScanScreen(
     var docDetected by remember { mutableStateOf(false) }
     var stableProgress by remember { mutableFloatStateOf(0f) }
 
-    // Mutable refs updated only from analyzer / reset on config change
-    val stableFrameCount = remember { mutableIntStateOf(0) }
-    val lastStableQuadRef = remember { mutableStateOf<CropQuad?>(null) }
-    val smoothedQuadRef = remember { mutableStateOf<CropQuad?>(null) }
-    val lastAutoCaptureMs = remember { mutableLongStateOf(0L) }
+    // Thread-safe tracker state shared between analysisExecutor and main thread
+    val trackerLock = remember { Any() }
+    var stableFrameCount = remember { 0 }
+    var lastStableQuad: CropQuad? = remember { null }
+    var smoothedQuad: CropQuad? = remember { null }
+    var lastAutoCaptureMs = remember { 0L }
     val captureInFlight = remember { AtomicBoolean(false) }
+
+    fun resetTracker() {
+        synchronized(trackerLock) {
+            smoothedQuad = null
+            lastStableQuad = null
+            stableFrameCount = 0
+        }
+        stableProgress = 0f
+    }
 
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var exposureIndex by remember { mutableIntStateOf(0) }
+    var bindAttempt by remember { mutableIntStateOf(0) }
 
+    val isDisposed = remember { AtomicBoolean(false) }
+    val bindToken = remember { AtomicInteger(0) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
+            bindToken.incrementAndGet()
             runCatching { cameraProviderRef?.unbindAll() }
             analysisExecutor.shutdown()
         }
@@ -225,6 +251,12 @@ fun ScanScreen(
                     capturedFiles.add(outFile)
                     isCapturing = false
                     captureInFlight.set(false)
+                    synchronized(trackerLock) {
+                        stableFrameCount = 0
+                        lastStableQuad = null
+                        lastAutoCaptureMs = System.currentTimeMillis()
+                    }
+                    stableProgress = 0f
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -294,6 +326,16 @@ fun ScanScreen(
             ) {
                 Text(strings.scanCameraUnavailable, color = Color.White, style = MaterialTheme.typography.bodyLarge)
                 Spacer(modifier = Modifier.height(16.dp))
+                FilledTonalButton(
+                    onClick = {
+                        cameraUnavailable = false
+                        bindAttempt += 1
+                    },
+                    modifier = Modifier.testTag("retry_camera_btn")
+                ) {
+                    Text(strings.retry)
+                }
+                Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = {
                         galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -308,16 +350,18 @@ fun ScanScreen(
         } else {
             val previewView = remember {
                 PreviewView(context).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                     implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                 }
             }
 
-            LaunchedEffect(useFrontCamera, selectedResolution) {
-                smoothedQuadRef.value = null
-                lastStableQuadRef.value = null
-                stableFrameCount.intValue = 0
-                stableProgress = 0f
+            LaunchedEffect(useFrontCamera, selectedResolution, bindAttempt) {
+                val thisBindId = bindToken.incrementAndGet()
+                resetTracker()
                 docDetected = false
                 cameraUnavailable = false
                 if (useFrontCamera) torchOn = false
@@ -325,8 +369,10 @@ fun ScanScreen(
 
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
                 cameraProviderFuture.addListener({
+                    if (isDisposed.get() || bindToken.get() != thisBindId) return@addListener
                     try {
                         val provider = cameraProviderFuture.get()
+                        if (isDisposed.get() || bindToken.get() != thisBindId) return@addListener
                         cameraProviderRef = provider
                         val selector = if (useFrontCamera) {
                             CameraSelector.DEFAULT_FRONT_CAMERA
@@ -447,39 +493,38 @@ fun ScanScreen(
                                 val res = DocumentEdgeDetector.detectFromLuminance(lum, outW, outH)
                                 val uprightAspect = outW.toFloat() / outH.coerceAtLeast(1)
 
-                                val nextSmoothed = if (res.isDocumentDetected) {
-                                    DocumentEdgeDetector.smoothQuad(smoothedQuadRef.value, res.quad, alpha = 0.32f)
-                                } else {
-                                    DocumentEdgeDetector.smoothQuad(
-                                        smoothedQuadRef.value,
-                                        DocumentEdgeDetector.defaultInsetQuad(),
-                                        alpha = 0.18f
-                                    )
-                                }
-                                smoothedQuadRef.value = nextSmoothed
-
+                                val nextSmoothed: CropQuad
                                 var nextProgress = 0f
                                 var shouldCapture = false
-                                if (autoCaptureEnabled && res.isDocumentDetected && !captureInFlight.get()) {
-                                    val prev = lastStableQuadRef.value
-                                    if (prev != null && DocumentEdgeDetector.areQuadsClose(prev, res.quad, maxDelta = 0.035f)) {
-                                        stableFrameCount.intValue += 1
+                                synchronized(trackerLock) {
+                                    nextSmoothed = if (res.isDocumentDetected) {
+                                        DocumentEdgeDetector.smoothQuad(smoothedQuad, res.quad, alpha = 0.34f)
                                     } else {
-                                        stableFrameCount.intValue = 0
+                                        DocumentEdgeDetector.defaultInsetQuad()
                                     }
-                                    lastStableQuadRef.value = res.quad
-                                    nextProgress = (stableFrameCount.intValue.toFloat() / REQUIRED_STABLE_FRAMES).coerceIn(0f, 1f)
+                                    smoothedQuad = if (res.isDocumentDetected) nextSmoothed else null
 
-                                    val now = System.currentTimeMillis()
-                                    if (stableFrameCount.intValue >= REQUIRED_STABLE_FRAMES && now - lastAutoCaptureMs.longValue > 2800L) {
-                                        lastAutoCaptureMs.longValue = now
-                                        stableFrameCount.intValue = 0
-                                        nextProgress = 0f
-                                        shouldCapture = true
+                                    if (autoCaptureFlag.get() && res.isDocumentDetected && !captureInFlight.get()) {
+                                        val prev = lastStableQuad
+                                        if (prev != null && DocumentEdgeDetector.areQuadsClose(prev, res.quad, maxDelta = 0.035f)) {
+                                            stableFrameCount += 1
+                                        } else {
+                                            stableFrameCount = 0
+                                        }
+                                        lastStableQuad = res.quad
+                                        nextProgress = (stableFrameCount.toFloat() / REQUIRED_STABLE_FRAMES).coerceIn(0f, 1f)
+
+                                        val now = System.currentTimeMillis()
+                                        if (stableFrameCount >= REQUIRED_STABLE_FRAMES && now - lastAutoCaptureMs > 2800L) {
+                                            lastAutoCaptureMs = now
+                                            stableFrameCount = 0
+                                            nextProgress = 0f
+                                            shouldCapture = true
+                                        }
+                                    } else {
+                                        stableFrameCount = 0
+                                        lastStableQuad = null
                                     }
-                                } else {
-                                    stableFrameCount.intValue = 0
-                                    lastStableQuadRef.value = null
                                 }
 
                                 // Publish all Compose state updates safely on the main thread
@@ -496,13 +541,30 @@ fun ScanScreen(
                         }
 
                         provider.unbindAll()
-                        val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, capture, analysis)
+                        val cam = try {
+                            provider.bindToLifecycle(lifecycleOwner, selector, preview, capture, analysis)
+                        } catch (_: Exception) {
+                            // Fallback for devices whose Camera2 stream table rejects 4:3 max-quality combos
+                            val fbPreview = Preview.Builder()
+                                .setTargetRotation(displayRotation)
+                                .build()
+                                .also { it.surfaceProvider = previewView.surfaceProvider }
+                            val fbCapture = ImageCapture.Builder()
+                                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                                .setJpegQuality(92)
+                                .setTargetRotation(displayRotation)
+                                .build()
+                            imageCapture = fbCapture
+                            provider.unbindAll()
+                            provider.bindToLifecycle(lifecycleOwner, selector, fbPreview, fbCapture, analysis)
+                        }
                         boundCamera = cam
                         hasFlashUnit = cam.cameraInfo.hasFlashUnit()
                         if (hasFlashUnit && !useFrontCamera) {
                             cam.cameraControl.enableTorch(torchOn)
                         }
-                    } catch (_: Exception) {
+                    } catch (err: Exception) {
+                        android.util.Log.e("ScanScreen", "Camera binding failed", err)
                         cameraUnavailable = true
                     }
                 }, mainExecutor)
@@ -584,25 +646,29 @@ fun ScanScreen(
 
                 // Optional rule-of-thirds alignment grid
                 if (showGrid) {
-                    val gridColor = Color.White.copy(alpha = 0.18f)
+                    val gridColor = Color.White.copy(alpha = 0.20f)
+                    val gridStroke = 1.dp.toPx()
                     for (i in 1..2) {
                         val t = i / 3f
-                        drawLine(gridColor, Offset(viewW * t, 0f), Offset(viewW * t, viewH), strokeWidth = 1.2f)
-                        drawLine(gridColor, Offset(0f, viewH * t), Offset(viewW, viewH * t), strokeWidth = 1.2f)
+                        drawLine(gridColor, Offset(viewW * t, 0f), Offset(viewW * t, viewH), strokeWidth = gridStroke)
+                        drawLine(gridColor, Offset(0f, viewH * t), Offset(viewW, viewH * t), strokeWidth = gridStroke)
                     }
                 }
 
-                val strokeColor = if (docDetected) Color(0xFF2DD4BF) else Color.White.copy(alpha = 0.50f)
-                drawPath(quadPath, color = strokeColor, style = Stroke(width = if (docDetected) 5f else 2.5f))
+                // Draw solid teal polygon only when a real document is locked; subtle brackets when idle
+                val strokeColor = if (docDetected) Color(0xFF2DD4BF) else Color.White.copy(alpha = 0.55f)
+                if (docDetected) {
+                    drawPath(quadPath, color = strokeColor, style = Stroke(width = 2.5.dp.toPx()))
+                }
 
-                // Crisp L-bracket corner indicators for professional viewfinder feel
-                val cornerLen = if (docDetected) 32f else 22f
-                val cornerStroke = if (docDetected) 8f else 4f
+                // Crisp density-scaled L-bracket corner indicators
+                val cornerLen = if (docDetected) 28.dp.toPx() else 22.dp.toPx()
+                val cornerStroke = if (docDetected) 4.dp.toPx() else 2.5.dp.toPx()
                 fun drawCornerBracket(c: Offset, n1: Offset, n2: Offset) {
                     fun toward(target: Offset): Offset {
                         val dx = target.x - c.x
                         val dy = target.y - c.y
-                        val len = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
+                        val len = hypot(dx, dy).coerceAtLeast(1f)
                         return Offset(c.x + dx / len * cornerLen, c.y + dy / len * cornerLen)
                     }
                     drawLine(strokeColor, c, toward(n1), strokeWidth = cornerStroke, cap = StrokeCap.Round)
@@ -613,10 +679,10 @@ fun ScanScreen(
                 drawCornerBracket(br, tr, bl)
                 drawCornerBracket(bl, tl, br)
 
-                // Tap-to-focus reticle
+                // Density-scaled tap-to-focus reticle
                 focusTapPoint?.let { fp ->
-                    drawCircle(color = Color(0xFFFDE047), radius = 44f, center = fp, style = Stroke(width = 3f))
-                    drawCircle(color = Color(0xFFFDE047).copy(alpha = 0.7f), radius = 5f, center = fp)
+                    drawCircle(color = Color(0xFFFDE047), radius = 24.dp.toPx(), center = fp, style = Stroke(width = 2.dp.toPx()))
+                    drawCircle(color = Color(0xFFFDE047).copy(alpha = 0.8f), radius = 3.dp.toPx(), center = fp)
                 }
             }
 
@@ -707,7 +773,12 @@ fun ScanScreen(
                         onClick = { resMenuOpen = true },
                         modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
                     ) {
-                        Text(selectedResolution.name.take(3), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                        val resBadge = when (selectedResolution) {
+                            CameraResolution.HIGH -> "HD"
+                            CameraResolution.STANDARD -> "STD"
+                            CameraResolution.COMPACT -> "ECO"
+                        }
+                        Text(resBadge, color = Color.White, style = MaterialTheme.typography.labelSmall)
                     }
                     DropdownMenu(expanded = resMenuOpen, onDismissRequest = { resMenuOpen = false }) {
                         CameraResolution.entries.forEach { res ->
@@ -788,7 +859,12 @@ fun ScanScreen(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .minimumInteractiveComponentSize()
-                                    .clickable { capturedFiles.removeAt(idx) }
+                                    .clickable {
+                                        if (idx in capturedFiles.indices) {
+                                            val removed = capturedFiles.removeAt(idx)
+                                            viewModel.container.storage.secureDeleteFile(removed)
+                                        }
+                                    }
                             ) {
                                 Box(
                                     contentAlignment = Alignment.Center,
@@ -881,14 +957,19 @@ fun ScanScreen(
                 // Finish / Proceed to Editor
                 if (capturedFiles.isNotEmpty()) {
                     Button(
+                        enabled = !isFinishing && !mainUiState.isBusy && !isCapturing,
                         onClick = {
+                            if (isFinishing || mainUiState.isBusy) return@Button
+                            isFinishing = true
                             val list = capturedFiles.toList()
                             if (appendToDocId != null) {
                                 viewModel.appendCapturedFilesToDocument(appendToDocId, list) {
+                                    isFinishing = false
                                     onProceedToEditor(appendToDocId)
                                 }
                             } else {
                                 viewModel.createDocumentFromCapturedFiles(list) { newDocId ->
+                                    isFinishing = false
                                     onProceedToEditor(newDocId)
                                 }
                             }

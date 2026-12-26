@@ -313,8 +313,12 @@ private fun ScanProMainScaffold(viewModel: MainViewModel) {
                             appendToDocId = route.appendToDocId,
                             onBack = { navController.popBackStack() },
                             onProceedToEditor = { docId ->
-                                navController.navigate(AppRoute.PageEditor(docId, 0)) {
-                                    popUpTo<AppRoute.Scan> { inclusive = true }
+                                if (route.appendToDocId != null) {
+                                    navController.popBackStack()
+                                } else {
+                                    navController.navigate(AppRoute.PageEditor(docId, 0)) {
+                                        popUpTo<AppRoute.Scan> { inclusive = true }
+                                    }
                                 }
                             }
                         )

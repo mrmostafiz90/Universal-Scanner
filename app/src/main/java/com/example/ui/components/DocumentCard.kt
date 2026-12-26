@@ -215,14 +215,14 @@ fun DocumentGridCard(
                     Text(
                         text = FileStorageManager.formatBytes(doc.totalSizeBytes),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (!isTrashMode) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = onToggleFavorite,
-                                modifier = Modifier.size(32.dp)
-                            ) {
+                            IconButton(onClick = onToggleFavorite) {
                                 Icon(
                                     imageVector = if (doc.isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
                                     contentDescription = strings.docsFavorites,
@@ -230,10 +230,7 @@ fun DocumentGridCard(
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
-                            IconButton(
-                                onClick = onToggleStar,
-                                modifier = Modifier.size(32.dp)
-                            ) {
+                            IconButton(onClick = onToggleStar) {
                                 Icon(
                                     imageVector = if (doc.isStarred) Icons.Filled.Star else Icons.Outlined.StarOutline,
                                     contentDescription = strings.docsStarred,

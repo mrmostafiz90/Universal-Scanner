@@ -249,8 +249,13 @@ class PdfReaderViewModel(
         if (currentAnnotations.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isSaving = true) }
-            val doc = repo.getDocumentById(docId) ?: return@launch
-            val pdfTarget = File(doc.pdfPath ?: return@launch)
+            val doc = repo.getDocumentById(docId)
+            val pdfPath = doc?.pdfPath
+            if (doc == null || pdfPath == null) {
+                _uiState.update { it.copy(isSaving = false, error = "PDF file missing") }
+                return@launch
+            }
+            val pdfTarget = File(pdfPath)
             val input = workingPdfFile ?: pdfTarget
             val outTemp = repo.storage.newExportCacheFile("annotated_${doc.id}.pdf")
 

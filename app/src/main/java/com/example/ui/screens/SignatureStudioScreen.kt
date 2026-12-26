@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
 import android.net.Uri
@@ -75,6 +74,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.localization.LocalStrings
+import com.example.scanner.ImageProcessor
 import com.example.ui.viewmodel.MainViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -100,14 +100,22 @@ fun SignatureStudioScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    val bmp = BitmapFactory.decodeStream(input)
-                    if (bmp != null) {
-                        viewModel.saveSignature(sigName.ifBlank { "Imported" }, bmp)
-                        sigName = ""
-                    }
+            val tmp = viewModel.container.storage.newTempCameraFile()
+            try {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Could not open selected image")
+                input.use { src -> tmp.outputStream().use { dst -> src.copyTo(dst) } }
+                val bmp = ImageProcessor.decodeSampledBitmap(tmp.absolutePath, 1200)
+                if (bmp != null) {
+                    viewModel.saveSignature(sigName.ifBlank { "Imported" }, bmp)
+                    sigName = ""
+                } else {
+                    viewModel.postMessage(strings.errInvalidImage)
                 }
+            } catch (err: Exception) {
+                viewModel.postMessage(err.message ?: strings.errInvalidImage)
+            } finally {
+                tmp.delete()
             }
         }
     }
@@ -271,7 +279,9 @@ fun SignatureStudioScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    val bmp = remember(sig.imagePath) { BitmapFactory.decodeFile(sig.imagePath) }
+                                    val bmp = remember(sig.imagePath) {
+                                        runCatching { ImageProcessor.decodeSampledBitmap(sig.imagePath, 600) }.getOrNull()
+                                    }
                                     if (bmp != null) {
                                         Image(
                                             bitmap = bmp.asImageBitmap(),

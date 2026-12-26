@@ -132,4 +132,77 @@ class DocumentRepositoryRobolectricTest {
         assertEquals(90, restored.defaultQuality)
         assertEquals(false, restored.autoCrop)
     }
+
+    @Test
+    fun testProtectedPdfFallbackPageCountAndPageLifecycle() = runTest {
+        // 1. Registering a protected PDF preserves fallbackPageCount (does not show 0 pages)
+        val srcImg = File(context.cacheDir, "life_p1.jpg")
+        val srcImg2 = File(context.cacheDir, "life_p2.jpg")
+        listOf(srcImg to Color.WHITE, srcImg2 to Color.LTGRAY).forEach { (f, c) ->
+            val b = Bitmap.createBitmap(180, 240, Bitmap.Config.ARGB_8888)
+            b.eraseColor(c)
+            storage.saveBitmapAtomic(b, f, Bitmap.CompressFormat.JPEG, 88)
+            b.recycle()
+        }
+
+        val fakeProtected = File(context.cacheDir, "locked_3p.pdf")
+        fakeProtected.writeBytes(byteArrayOf(1, 2, 3, 4, 5))
+        val lockedDoc = repo.registerGeneratedPdfDocument(
+            title = "Locked 3p",
+            pdfFile = fakeProtected,
+            folderId = null,
+            isPasswordProtected = true,
+            fallbackPageCount = 3
+        )
+        assertEquals(3, lockedDoc.pageCount)
+        assertTrue(lockedDoc.isPdfPasswordProtected)
+
+        // 2. Two-page doc: reorder updates thumbnailPath & ocrSummaryText
+        val doc = repo.createDocumentFromCapturedImages(
+            title = "Multi Page",
+            sourceFiles = listOf(srcImg, srcImg2),
+            defaultAdjustments = ImageAdjustments(),
+            autoCrop = false,
+            exportOptions = PdfExportOptions(title = "Multi Page"),
+            folderId = null,
+            encryptLocal = false
+        ).getOrThrow()
+        val initialPages = repo.getPagesOnce(doc.id)
+        assertEquals(2, initialPages.size)
+        repo.saveOcrForPage(initialPages[0], "FIRST_PAGE_TEXT")
+        repo.saveOcrForPage(initialPages[1], "SECOND_PAGE_TEXT")
+
+        val beforeReorder = repo.getDocumentById(doc.id)!!
+        val originalThumb = beforeReorder.thumbnailPath
+
+        val reloadedPages = repo.getPagesOnce(doc.id)
+        repo.reorderPages(doc.id, listOf(reloadedPages[1], reloadedPages[0]))
+        val afterReorder = repo.getDocumentById(doc.id)!!
+        assertTrue(
+            "OCR summary order must put SECOND_PAGE_TEXT first: ${afterReorder.ocrSummaryText}",
+            afterReorder.ocrSummaryText.indexOf("SECOND_PAGE_TEXT") < afterReorder.ocrSummaryText.indexOf("FIRST_PAGE_TEXT")
+        )
+        assertTrue(
+            "Thumbnail path must update after moving page 2 to index 0",
+            afterReorder.thumbnailPath != originalThumb
+        )
+
+        // 3. Deleting pages down to 0 clears thumbnail, PDF, size, and pageCount
+        val toDelete = repo.getPagesOnce(doc.id)
+        repo.deletePageFromDocument(toDelete[0])
+        assertEquals(1, repo.getDocumentById(doc.id)!!.pageCount)
+
+        val lastPage = repo.getPagesOnce(doc.id).single()
+        val stalePdfPath = repo.getDocumentById(doc.id)!!.pdfPath
+        repo.deletePageFromDocument(lastPage)
+        val emptyDoc = repo.getDocumentById(doc.id)!!
+        assertEquals(0, emptyDoc.pageCount)
+        assertEquals(0L, emptyDoc.totalSizeBytes)
+        assertEquals(null, emptyDoc.thumbnailPath)
+        assertEquals("", emptyDoc.ocrSummaryText)
+        assertTrue(
+            "Stale PDF must be deleted when last page is removed",
+            stalePdfPath == null || !File(stalePdfPath).exists()
+        )
+    }
 }

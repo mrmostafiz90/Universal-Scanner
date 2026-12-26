@@ -2,6 +2,7 @@ package com.example
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import com.example.core.FileStorageManager
 import com.example.data.model.CropQuad
 import com.example.data.model.FilterType
 import com.example.data.model.ImageAdjustments
@@ -175,5 +176,106 @@ class ScanProCoreTests {
 
         val smoothed = DocumentEdgeDetector.smoothQuad(DocumentEdgeDetector.defaultInsetQuad(), ordered, alpha = 0.5f)
         assertTrue(smoothed.topLeft.x > 0.08f && smoothed.topLeft.x < 0.15f)
+    }
+
+    @Test
+    fun testQuadRotationRoundTrip() {
+        val q = CropQuad(
+            topLeft = NormalizedPoint(0.12f, 0.18f),
+            topRight = NormalizedPoint(0.84f, 0.14f),
+            bottomRight = NormalizedPoint(0.90f, 0.86f),
+            bottomLeft = NormalizedPoint(0.16f, 0.82f)
+        )
+        listOf(0, 90, 180, 270).forEach { deg ->
+            val rot = DocumentEdgeDetector.rotateQuadCw(q, deg)
+            val back = DocumentEdgeDetector.rotateQuadCcw(rot, deg)
+            assertEquals("deg=$deg tl.x", q.topLeft.x, back.topLeft.x, 0.001f)
+            assertEquals("deg=$deg tl.y", q.topLeft.y, back.topLeft.y, 0.001f)
+            assertEquals("deg=$deg tr.x", q.topRight.x, back.topRight.x, 0.001f)
+            assertEquals("deg=$deg br.y", q.bottomRight.y, back.bottomRight.y, 0.001f)
+            assertEquals("deg=$deg bl.x", q.bottomLeft.x, back.bottomLeft.x, 0.001f)
+        }
+    }
+
+    @Test
+    fun testEdgeDetectorReturnsFullFrameWhenNoDocument() {
+        val bmp = Bitmap.createBitmap(200, 260, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.rgb(125, 128, 130))
+        val res = DocumentEdgeDetector.detectFromBitmap(bmp)
+        assertFalse("Uniform grey frame should not trigger detection", res.isDocumentDetected)
+        assertTrue("Fallback quad must preserve full frame instead of slicing 8%", res.quad.isFullFrame())
+        bmp.recycle()
+    }
+
+    @Test
+    fun testDarkBannerNotBlownOutByDocumentClear() {
+        val bmp = Bitmap.createBitmap(220, 280, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.rgb(240, 240, 240))
+        // Large dark header banner / ID photo region
+        for (y in 20 until 95) {
+            for (x in 20 until 200) {
+                bmp.setPixel(x, y, Color.rgb(42, 48, 56))
+            }
+        }
+        val clear = ImageProcessor.applyAdjustments(bmp, ImageAdjustments(filterType = FilterType.DOCUMENT_CLEAR))
+        val bannerLum = Color.red(clear.getPixel(110, 55))
+        val paperLum = Color.red(clear.getPixel(110, 180))
+        assertTrue("Large dark banner must stay dark (not blown out): $bannerLum", bannerLum < 120)
+        assertTrue("White paper must stay bright: $paperLum", paperLum > 225)
+        clear.recycle()
+        bmp.recycle()
+    }
+
+    @Test
+    fun testSanitizeFileNameHandlesUnsafePathsAndPreservesBengali() {
+        assertEquals("document", FileStorageManager.sanitizeFileName("   ///..::  "))
+        assertEquals("report_2025", FileStorageManager.sanitizeFileName("report/2025*?\"<>|"))
+        val bengali = FileStorageManager.sanitizeFileName("আমার ডকুমেন্ট/০১")
+        assertTrue("Bengali letters should remain intact: $bengali", bengali.any { it.code in 0x0980..0x09FF })
+        assertFalse("Slashes must be removed: $bengali", bengali.contains('/'))
+        val longName = FileStorageManager.sanitizeFileName("a".repeat(150))
+        assertTrue("Sanitized filename must be capped <= 80 chars: ${longName.length}", longName.length <= 80)
+    }
+
+    @Test
+    fun testWarmLightingWhiteBalanceAndFloatRotation() {
+        val w = 200
+        val h = 240
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Warm indoor yellow paper cast (R=228, G=206, B=160 -> R-B = 68)
+        bmp.eraseColor(Color.rgb(228, 206, 160))
+        for (y in 105 until 120) {
+            for (x in 25 until 175) bmp.setPixel(x, y, Color.rgb(30, 26, 20))
+        }
+
+        val clear = ImageProcessor.applyAdjustments(bmp, ImageAdjustments(filterType = FilterType.DOCUMENT_CLEAR))
+        val p = clear.getPixel(40, 40)
+        val castAfter = kotlin.math.abs(Color.red(p) - Color.blue(p))
+        assertTrue("Warm yellow cast (68) must be reduced on paper: after=$castAfter r=${Color.red(p)} b=${Color.blue(p)}", castAfter < 35)
+        assertTrue("Paper should become bright white: lum=${Color.red(p)}", Color.red(p) > 215)
+        val ink = clear.getPixel(100, 112)
+        assertTrue("Dark ink must remain dark: ${Color.red(ink)}", Color.red(ink) < 95)
+
+        val rotated = ImageProcessor.rotateBitmapFloat(bmp, 18f)
+        assertTrue("Arbitrary rotation should expand bounding box", rotated.width > bmp.width && rotated.height > bmp.height)
+
+        clear.recycle()
+        rotated.recycle()
+        bmp.recycle()
+    }
+
+    @Test
+    fun testLowContrastPaperDetected() {
+        val w = 220
+        val h = 300
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Soft light desk (168) with bright cream paper (218) — delta ~50
+        bmp.eraseColor(Color.rgb(165, 162, 158))
+        for (y in 36 until 264) {
+            for (x in 28 until 192) bmp.setPixel(x, y, Color.rgb(218, 218, 215))
+        }
+        val res = DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 220)
+        assertTrue("Low-contrast paper on light desk should be detected", res.isDocumentDetected)
+        bmp.recycle()
     }
 }

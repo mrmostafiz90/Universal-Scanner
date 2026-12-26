@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.app.Activity
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -83,6 +82,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,10 +96,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -109,6 +111,7 @@ import com.example.data.model.NormalizedPoint
 import com.example.data.model.PdfAnnotationItem
 import com.example.localization.LocalStrings
 import com.example.pdf.PdfPrintAndShareHelper
+import com.example.scanner.ImageProcessor
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.PdfReaderViewModel
 import kotlinx.coroutines.launch
@@ -149,9 +152,20 @@ fun PdfViewerEditorScreen(
 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        zoomScale = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
-        panOffset = if (zoomScale > 1.02f) panOffset + panChange else Offset.Zero
+        val nextZoom = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
+        zoomScale = nextZoom
+        if (nextZoom <= 1.02f) {
+            panOffset = Offset.Zero
+        } else {
+            val maxPanX = (viewportSize.width * (nextZoom - 1f) / 2f).coerceAtLeast(0f)
+            val maxPanY = (viewportSize.height * (nextZoom - 1f) / 2f).coerceAtLeast(0f)
+            panOffset = Offset(
+                x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+            )
+        }
     }
 
     var pendingTextAnnotation by remember { mutableStateOf<Triple<Int, AnnotationKind, Offset>?>(null) }
@@ -375,6 +389,7 @@ fun PdfViewerEditorScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .onSizeChanged { viewportSize = it }
                     .then(
                         if (uiState.activeTool == null) Modifier.transformable(transformState) else Modifier
                     )
@@ -553,7 +568,9 @@ fun PdfViewerEditorScreen(
                                     modifier = Modifier.padding(10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    val bmp = remember(sig.imagePath) { BitmapFactory.decodeFile(sig.imagePath) }
+                                    val bmp = remember(sig.imagePath) {
+                                        runCatching { ImageProcessor.decodeSampledBitmap(sig.imagePath, 600) }.getOrNull()
+                                    }
                                     if (bmp != null) {
                                         Image(
                                             bitmap = bmp.asImageBitmap(),
@@ -790,9 +807,13 @@ private fun PdfInteractivePageView(
                 it.kind == AnnotationKind.TEXT_BOX || it.kind == AnnotationKind.STICKY_NOTE || it.kind == AnnotationKind.SIGNATURE
             }.forEach { ann ->
                 if (ann.kind == AnnotationKind.SIGNATURE) {
-                    val sigBmp = remember(ann.signaturePath) { BitmapFactory.decodeFile(ann.signaturePath) }
+                    val sigBmp = remember(ann.signaturePath) {
+                        runCatching { ImageProcessor.decodeSampledBitmap(ann.signaturePath, 600) }.getOrNull()
+                    }
                     if (sigBmp != null) {
                         val isSel = ann.id == selectedSignatureId
+                        val currentAnn by rememberUpdatedState(ann)
+                        val density = resourcesDensity()
                         Image(
                             bitmap = sigBmp.asImageBitmap(),
                             contentDescription = "Signature",
@@ -800,8 +821,8 @@ private fun PdfInteractivePageView(
                             modifier = Modifier
                                 .offset { IntOffset((ann.x * boxW).roundToInt(), (ann.y * boxH).roundToInt()) }
                                 .size(
-                                    width = ((ann.width * boxW) / resourcesDensity()).dp,
-                                    height = ((ann.height * boxH) / resourcesDensity()).dp
+                                    width = ((ann.width * boxW) / density).dp,
+                                    height = ((ann.height * boxH) / density).dp
                                 )
                                 .rotate(ann.rotationDeg)
                                 .then(
@@ -809,19 +830,22 @@ private fun PdfInteractivePageView(
                                     else Modifier
                                 )
                                 .pointerInput(ann.id) {
-                                    detectTapGestures { vm.selectSignatureAnnotation(ann.id) }
+                                    detectTapGestures { vm.selectSignatureAnnotation(currentAnn.id) }
                                 }
                                 .pointerInput(ann.id) {
                                     detectDragGestures { change, drag ->
                                         change.consume()
-                                        vm.selectSignatureAnnotation(ann.id)
+                                        val latest = currentAnn
+                                        vm.selectSignatureAnnotation(latest.id)
+                                        val nx = (latest.x + drag.x / boxW).coerceIn(0f, (1f - latest.width).coerceAtLeast(0f))
+                                        val ny = (latest.y + drag.y / boxH).coerceIn(0f, (1f - latest.height).coerceAtLeast(0f))
                                         vm.updateSignatureTransform(
-                                            ann.id,
-                                            ann.x + drag.x / boxW,
-                                            ann.y + drag.y / boxH,
-                                            ann.width,
-                                            ann.height,
-                                            ann.rotationDeg
+                                            latest.id,
+                                            nx,
+                                            ny,
+                                            latest.width,
+                                            latest.height,
+                                            latest.rotationDeg
                                         )
                                     }
                                 }

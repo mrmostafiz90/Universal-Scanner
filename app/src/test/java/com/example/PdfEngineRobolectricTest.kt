@@ -11,6 +11,7 @@ import com.example.pdf.PageInput
 import com.example.pdf.PdfEngine
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -67,7 +68,22 @@ class PdfEngineRobolectricTest {
         PDDocument.load(outPdf, "secret").use { doc ->
             assertEquals(3, doc.numberOfPages)
             assertTrue(doc.isEncrypted)
+            val extracted = PDFTextStripper().getText(doc)
+            assertTrue(
+                "Generated PDF must retain Bengali Unicode glyphs (OCR/watermark): '$extracted'",
+                extracted.any { it.code in 0x0980..0x09FF }
+            )
+            assertTrue(
+                "Generated PDF must retain English OCR text: '$extracted'",
+                extracted.contains("Sample English")
+            )
         }
+
+        // Split encrypted PDF using inputPassword
+        val encSplit = File(context.cacheDir, "protected_split.pdf")
+        val splitRes = pdfEngine.splitPdfByRange(outPdf, "1-2", encSplit, inputPassword = "secret")
+        assertTrue("Encrypted PDF split failed: ${splitRes.exceptionOrNull()}", splitRes.isSuccess)
+        PDDocument.load(encSplit).use { assertEquals(2, it.numberOfPages) }
     }
 
     @Test
@@ -120,6 +136,50 @@ class PdfEngineRobolectricTest {
         )
         val annRes = pdfEngine.flattenAnnotationsToPdf(transformed, anns, annotated)
         assertTrue(annRes.isSuccess)
-        PDDocument.load(annotated).use { assertEquals(2, it.numberOfPages) }
+        PDDocument.load(annotated).use {
+            assertEquals(2, it.numberOfPages)
+            val text = PDFTextStripper().getText(it)
+            assertTrue("Annotated PDF must retain English text: '$text'", text.contains("Verified"))
+        }
+
+        // Rotated signature flattening + password re-encryption preservation
+        val sigFile = File(context.cacheDir, "sig_test.png")
+        val sigBmp = Bitmap.createBitmap(160, 60, Bitmap.Config.ARGB_8888)
+        sigBmp.eraseColor(Color.TRANSPARENT)
+        for (x in 15 until 145) {
+            sigBmp.setPixel(x, 30, Color.BLUE)
+            sigBmp.setPixel(x, 31, Color.BLUE)
+        }
+        storage.saveBitmapAtomic(sigBmp, sigFile, Bitmap.CompressFormat.PNG, 100)
+        sigBmp.recycle()
+
+        val protectedBase = File(context.cacheDir, "protected_base.pdf")
+        pdfEngine.createPdfFromPages(
+            pages = listOf(PageInput(img.absolutePath)),
+            outputFile = protectedBase,
+            options = PdfExportOptions(title = "Locked", password = "secret")
+        ).getOrThrow()
+
+        val signedOut = File(context.cacheDir, "signed_protected.pdf")
+        val sigRes = pdfEngine.flattenAnnotationsToPdf(
+            inputFile = protectedBase,
+            annotations = listOf(
+                com.example.data.model.PdfAnnotationItem(
+                    id = "sig1",
+                    pageIndex = 0,
+                    kind = com.example.data.model.AnnotationKind.SIGNATURE,
+                    x = 0.2f, y = 0.65f, width = 0.35f, height = 0.14f,
+                    rotationDeg = 18f,
+                    signaturePath = sigFile.absolutePath
+                )
+            ),
+            outputFile = signedOut,
+            password = "secret"
+        )
+        assertTrue("Rotated signature flatten failed: ${sigRes.exceptionOrNull()}", sigRes.isSuccess)
+        PDDocument.load(signedOut, "secret").use { doc ->
+            assertTrue("Re-saved annotated PDF must stay password-protected", doc.isEncrypted)
+            assertEquals(1, doc.numberOfPages)
+        }
     }
 }

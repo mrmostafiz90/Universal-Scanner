@@ -10,6 +10,8 @@ import com.example.scanner.ImageProcessor
 import com.googlecode.tesseract.android.TessBaseAPI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
@@ -35,18 +37,31 @@ class TesseractOcrEngine(
         Triple("ara", "Arabic / العربية (ara)", false)
     )
 
-    suspend fun ensureBundledModelsExtracted() = withContext(Dispatchers.IO) {
-        val dir = storage.tessdataDir
-        if (!dir.exists()) dir.mkdirs()
+    private val extractMutex = Mutex()
 
-        listOf("eng.traineddata", "ben.traineddata").forEach { fileName ->
-            val target = File(dir, fileName)
-            if (!target.exists() || target.length() < 10_000L) {
-                runCatching {
-                    context.assets.open("tessdata/$fileName").use { input ->
-                        FileOutputStream(target).use { output ->
-                            input.copyTo(output)
+    suspend fun ensureBundledModelsExtracted() = withContext(Dispatchers.IO) {
+        extractMutex.withLock {
+            val dir = storage.tessdataDir
+            if (!dir.exists()) dir.mkdirs()
+
+            listOf("eng.traineddata", "ben.traineddata").forEach { fileName ->
+                val target = File(dir, fileName)
+                if (!target.exists() || target.length() < 10_000L) {
+                    val tmp = File(dir, "$fileName.tmp")
+                    runCatching {
+                        context.assets.open("tessdata/$fileName").use { input ->
+                            FileOutputStream(tmp).use { output ->
+                                input.copyTo(output)
+                                output.flush()
+                            }
                         }
+                        if (target.exists()) target.delete()
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
+                        }
+                    }.onFailure {
+                        tmp.delete()
                     }
                 }
             }
@@ -76,27 +91,37 @@ class TesseractOcrEngine(
             val req = Request.Builder().url(url).build()
             val target = File(storage.tessdataDir, "$code.traineddata")
             val tmp = File(storage.tessdataDir, "$code.traineddata.tmp")
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val body = resp.body ?: error("Empty response")
-                val total = body.contentLength().coerceAtLeast(1L)
-                body.byteStream().use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buf = ByteArray(8192)
-                        var copied = 0L
-                        while (true) {
-                            if (!isActive) error("Cancelled")
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            output.write(buf, 0, read)
-                            copied += read
-                            onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                    val body = resp.body ?: error("Empty response")
+                    val total = body.contentLength().coerceAtLeast(1L)
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            val buf = ByteArray(8192)
+                            var copied = 0L
+                            while (true) {
+                                if (!isActive) error("Cancelled")
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                copied += read
+                                onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+                            }
+                            output.flush()
                         }
                     }
                 }
+                if (tmp.length() < 10_000L) error("Downloaded model file is incomplete")
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+            } catch (e: Exception) {
+                tmp.delete()
+                throw e
             }
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
             Unit
         }
     }
@@ -186,16 +211,14 @@ class TesseractOcrEngine(
     }
 
     private fun runTessApi(bitmap: Bitmap, tessCode: String): String {
-        val tess = TessBaseAPI()
+        val dataPath = context.filesDir.absolutePath
+        var tess = TessBaseAPI()
         return try {
-            val initialized = tess.init(
-                context.filesDir.absolutePath,
-                tessCode,
-                TessBaseAPI.OEM_LSTM_ONLY
-            )
+            val initialized = tess.init(dataPath, tessCode, TessBaseAPI.OEM_LSTM_ONLY)
             if (!initialized) {
-                // Fallback to default engine mode if LSTM init fails
-                if (!tess.init(context.filesDir.absolutePath, tessCode)) {
+                tess.recycle()
+                tess = TessBaseAPI()
+                if (!tess.init(dataPath, tessCode)) {
                     error("Failed to initialize Tesseract for $tessCode")
                 }
             }
@@ -205,7 +228,7 @@ class TesseractOcrEngine(
             tess.setImage(bitmap)
             tess.utF8Text ?: ""
         } finally {
-            tess.recycle()
+            runCatching { tess.recycle() }
         }
     }
 }

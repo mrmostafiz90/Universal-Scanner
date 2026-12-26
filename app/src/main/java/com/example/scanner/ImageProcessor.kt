@@ -178,6 +178,27 @@ object ImageProcessor {
         return transformBitmap(source, m, recycleInput)
     }
 
+    /** Rotates [source] by an arbitrary angle onto a fresh software ARGB_8888 bitmap without corner clipping. */
+    fun rotateBitmapFloat(source: Bitmap, degrees: Float, recycleInput: Boolean = false): Bitmap {
+        if (abs(degrees % 360f) < 0.05f) return source
+        val rad = Math.toRadians(degrees.toDouble())
+        val c = abs(kotlin.math.cos(rad))
+        val s = abs(kotlin.math.sin(rad))
+        val outW = (source.width * c + source.height * s).roundToInt().coerceAtLeast(1)
+        val outH = (source.width * s + source.height * c).roundToInt().coerceAtLeast(1)
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val drawMatrix = Matrix().apply {
+            postTranslate(-source.width / 2f, -source.height / 2f)
+            postRotate(degrees)
+            postTranslate(outW / 2f, outH / 2f)
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+        canvas.drawBitmap(source, drawMatrix, paint)
+        if (recycleInput && out !== source) source.recycle()
+        return out
+    }
+
     /**
      * Transforms [source] via [matrix] onto a freshly allocated software ARGB_8888 bitmap
      * so pixel-buffer operations (`getPixels`/`setPixels`) always succeed across Android
@@ -332,26 +353,37 @@ object ImageProcessor {
             adj.filterType == FilterType.MAGIC_COLOR ||
             adj.filterType == FilterType.BACKGROUND_WHITENING ||
             adj.filterType == FilterType.SHADOW_REDUCTION ||
-            adj.filterType == FilterType.AUTO_ENHANCE
+            adj.filterType == FilterType.AUTO_ENHANCE ||
+            adj.filterType == FilterType.BLACK_WHITE
 
         if (needsIllumNorm) {
             val strength = when (adj.filterType) {
-                FilterType.DOCUMENT_CLEAR -> (0.85f * intensity).coerceIn(0f, 1f)
-                FilterType.MAGIC_COLOR -> (0.82f * intensity).coerceIn(0f, 1f)
-                FilterType.BACKGROUND_WHITENING -> (0.95f * intensity).coerceIn(0f, 1f)
-                FilterType.SHADOW_REDUCTION -> (0.92f * intensity).coerceIn(0f, 1f)
+                FilterType.DOCUMENT_CLEAR -> (0.82f * intensity).coerceIn(0f, 1f)
+                FilterType.MAGIC_COLOR -> (0.80f * intensity).coerceIn(0f, 1f)
+                FilterType.BACKGROUND_WHITENING -> (0.94f * intensity).coerceIn(0f, 1f)
+                FilterType.SHADOW_REDUCTION -> (0.90f * intensity).coerceIn(0f, 1f)
                 FilterType.AUTO_ENHANCE -> (0.55f * intensity).coerceIn(0f, 1f)
-                else -> 0f
+                FilterType.BLACK_WHITE -> 0.55f
+                FilterType.ORIGINAL,
+                FilterType.GRAYSCALE,
+                FilterType.PHOTO_MODE,
+                FilterType.HIGH_CONTRAST,
+                FilterType.BRIGHTNESS,
+                FilterType.CONTRAST,
+                FilterType.SHARPNESS,
+                FilterType.SATURATION,
+                FilterType.EXPOSURE,
+                FilterType.NOISE_REDUCTION -> 0f
             }
             applyIlluminationNormalization(
                 bitmap = working,
                 strength = strength,
-                preserveColor = adj.filterType != FilterType.GRAYSCALE,
+                preserveColor = adj.filterType != FilterType.BLACK_WHITE,
                 stretchWhitePoint = adj.filterType == FilterType.DOCUMENT_CLEAR ||
                     adj.filterType == FilterType.MAGIC_COLOR ||
                     adj.filterType == FilterType.BACKGROUND_WHITENING,
                 vibranceBoost = when (adj.filterType) {
-                    FilterType.MAGIC_COLOR -> 0.35f * intensity
+                    FilterType.MAGIC_COLOR -> 0.30f * intensity
                     FilterType.AUTO_ENHANCE -> 0.14f * intensity
                     else -> 0f
                 }
@@ -363,23 +395,23 @@ object ImageProcessor {
         when (adj.filterType) {
             FilterType.ORIGINAL -> Unit
             FilterType.AUTO_ENHANCE -> {
-                cm.postConcat(contrastBrightnessMatrix(1.12f, 4f, intensity))
+                cm.postConcat(contrastBrightnessMatrix(1.10f, 4f, intensity))
                 cm.postConcat(ColorMatrix().apply { setSaturation(1.0f + 0.10f * intensity) })
             }
             FilterType.MAGIC_COLOR -> {
-                cm.postConcat(contrastBrightnessMatrix(1.22f, 6f, intensity))
-                cm.postConcat(ColorMatrix().apply { setSaturation(1.0f + 0.30f * intensity) })
+                cm.postConcat(contrastBrightnessMatrix(1.18f, 4f, intensity))
+                cm.postConcat(ColorMatrix().apply { setSaturation(1.0f + 0.25f * intensity) })
             }
             FilterType.BLACK_WHITE -> {
                 cm.postConcat(ColorMatrix().apply { setSaturation(0f) })
             }
             FilterType.GRAYSCALE -> {
                 cm.postConcat(ColorMatrix().apply { setSaturation(1f - intensity.coerceIn(0f, 1f)) })
-                cm.postConcat(contrastBrightnessMatrix(1.18f, 6f, intensity))
+                cm.postConcat(contrastBrightnessMatrix(1.16f, 4f, intensity))
             }
             FilterType.DOCUMENT_CLEAR -> {
-                cm.postConcat(contrastBrightnessMatrix(1.26f, 8f, intensity))
-                cm.postConcat(ColorMatrix().apply { setSaturation(0.70f) })
+                cm.postConcat(contrastBrightnessMatrix(1.14f, 6f, intensity))
+                cm.postConcat(ColorMatrix().apply { setSaturation(0.88f) })
             }
             FilterType.PHOTO_MODE -> {
                 cm.postConcat(ColorMatrix().apply { setSaturation(1.0f + 0.14f * intensity) })
@@ -445,8 +477,17 @@ object ImageProcessor {
         // 3. Extra user slider shadow lift / background whitening (when not already dominated by preset)
         val userShadow = if (!needsIllumNorm) adj.shadowReduction else (adj.shadowReduction - 0.2f).coerceAtLeast(0f)
         val userWhiten = if (!needsIllumNorm) adj.backgroundWhitening else (adj.backgroundWhitening - 0.2f).coerceAtLeast(0f)
-        if (adj.filterType != FilterType.BLACK_WHITE && (userShadow > 0.06f || userWhiten > 0.06f)) {
-            applyToneLiftAndWhiteClip(working, userShadow.coerceIn(0f, 1f), userWhiten.coerceIn(0f, 1f))
+        if (adj.filterType != FilterType.BLACK_WHITE && userShadow > 0.08f) {
+            applyIlluminationNormalization(
+                bitmap = working,
+                strength = (userShadow * 0.72f).coerceIn(0f, 0.85f),
+                preserveColor = true,
+                stretchWhitePoint = false,
+                vibranceBoost = 0f
+            )
+        }
+        if (adj.filterType != FilterType.BLACK_WHITE && userWhiten > 0.08f) {
+            applyToneLiftAndWhiteClip(working, 0f, userWhiten.coerceIn(0f, 1f))
         }
 
         // 4. Sauvola adaptive local thresholding for razor-sharp Black & White mode
@@ -498,9 +539,22 @@ object ImageProcessor {
      * Completely neutralizes shadows, desk lighting gradients, and yellow/warm color cast.
      */
     private fun estimateBackgroundIllumination(lum: IntArray, w: Int, h: Int): IntArray {
-        val scaleW = 48
-        val scaleH = (h * scaleW / w.coerceAtLeast(1)).coerceIn(24, 64)
+        val scaleW = 18
+        val scaleH = (h * scaleW / w.coerceAtLeast(1)).coerceIn(12, 28)
         val grid = IntArray(scaleW * scaleH)
+
+        // Global paper reference prevents dark banners/ID photos/logos from being blown out to grey
+        val hist = IntArray(256)
+        val stepSample = max(1, lum.size / 8000)
+        var sCount = 0
+        var idxS = 0
+        while (idxS < lum.size) {
+            hist[lum[idxS].coerceIn(0, 255)]++
+            sCount++
+            idxS += stepSample
+        }
+        val (_, globalPaperLum) = percentileRange(hist, sCount.coerceAtLeast(1), 0.02f, 0.88f)
+        val bgFloor = (globalPaperLum * 0.52f).toInt().coerceIn(56, 175)
 
         val cellW = max(1f, w.toFloat() / scaleW)
         val cellH = max(1f, h.toFloat() / scaleH)
@@ -540,9 +594,9 @@ object ImageProcessor {
                             max2 = v
                         }
                     }
-                    grid[gy * scaleW + gx] = if (count >= 4) max2 else max1
+                    grid[gy * scaleW + gx] = max(bgFloor, if (count >= 4) max2 else max1)
                 } else {
-                    grid[gy * scaleW + gx] = 200
+                    grid[gy * scaleW + gx] = globalPaperLum.coerceAtLeast(bgFloor)
                 }
             }
         }
@@ -565,7 +619,7 @@ object ImageProcessor {
                             cnt++
                         }
                     }
-                    next[y * scaleW + x] = (sum / cnt.coerceAtLeast(1)).coerceAtLeast(48)
+                    next[y * scaleW + x] = (sum / cnt.coerceAtLeast(1)).coerceAtLeast(bgFloor)
                 }
             }
             cur = next
@@ -592,7 +646,7 @@ object ImageProcessor {
 
                 val top = v00 + (v10 - v00) * tx
                 val bot = v01 + (v11 - v01) * tx
-                out[rowOff + x] = (top + (bot - top) * ty).toInt().coerceIn(48, 255)
+                out[rowOff + x] = (top + (bot - top) * ty).toInt().coerceIn(bgFloor, 255)
             }
         }
         return out
@@ -618,7 +672,49 @@ object ImageProcessor {
         }
 
         val bg = estimateBackgroundIllumination(lum, w, h)
-        val whiteThresh = if (stretchWhitePoint) (226 - strength * 30f).toInt().coerceIn(185, 240) else 255
+        val whiteThresh = if (stretchWhitePoint) (232 - strength * 22f).toInt().coerceIn(202, 244) else 255
+
+        // Estimate gentle paper-anchored white balance (neutralizes warm/yellow indoor bulbs
+        // while keeping stamps, photos, and ink colors natural)
+        var wbR = 1f
+        var wbG = 1f
+        var wbB = 1f
+        if (preserveColor && stretchWhitePoint) {
+            var sumR = 0L
+            var sumG = 0L
+            var sumB = 0L
+            var paperCnt = 0
+            val sampleStep = max(1, pixels.size / 6000)
+            var idx = 0
+            while (idx < pixels.size) {
+                val p = pixels[idx]
+                val pr = (p shr 16) and 0xFF
+                val pg = (p shr 8) and 0xFF
+                val pb = p and 0xFF
+                val pl = lum[idx]
+                val pChroma = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
+                if (pl >= bg[idx] - 10 && pl >= 110 && pChroma < 85) {
+                    sumR += pr
+                    sumG += pg
+                    sumB += pb
+                    paperCnt++
+                }
+                idx += sampleStep
+            }
+            if (paperCnt >= 25) {
+                val avgR = sumR.toFloat() / paperCnt
+                val avgG = sumG.toFloat() / paperCnt
+                val avgB = sumB.toFloat() / paperCnt
+                val avgL = (avgR + avgG + avgB) / 3f
+                val castSpan = max(avgR, max(avgG, avgB)) - min(avgR, min(avgG, avgB))
+                if (avgL > 80f && castSpan > 10f && castSpan < 85f) {
+                    val wbBlend = (strength * 0.85f).coerceIn(0f, 0.85f)
+                    wbR = 1f + ((avgL / avgR.coerceAtLeast(1f)).coerceIn(0.84f, 1.22f) - 1f) * wbBlend
+                    wbG = 1f + ((avgL / avgG.coerceAtLeast(1f)).coerceIn(0.84f, 1.22f) - 1f) * wbBlend
+                    wbB = 1f + ((avgL / avgB.coerceAtLeast(1f)).coerceIn(0.84f, 1.22f) - 1f) * wbBlend
+                }
+            }
+        }
 
         for (i in pixels.indices) {
             val p = pixels[i]
@@ -626,23 +722,23 @@ object ImageProcessor {
             val g = (p shr 8) and 0xFF
             val b = p and 0xFF
 
-            val bgVal = bg[i].coerceAtLeast(48)
-            val gain = (250f / bgVal).coerceIn(0.85f, 2.8f)
+            val bgVal = bg[i].coerceAtLeast(56)
+            val gain = (248f / bgVal).coerceIn(0.88f, 2.2f)
             val blendGain = 1f + (gain - 1f) * strength
 
-            var nr = (r * blendGain).toInt().coerceIn(0, 255)
-            var ng = (g * blendGain).toInt().coerceIn(0, 255)
-            var nb = (b * blendGain).toInt().coerceIn(0, 255)
+            var nr = (r * blendGain * wbR).toInt().coerceIn(0, 255)
+            var ng = (g * blendGain * wbG).toInt().coerceIn(0, 255)
+            var nb = (b * blendGain * wbB).toInt().coerceIn(0, 255)
 
             val nl = (nr * 77 + ng * 150 + nb * 29) shr 8
             val maxC = max(nr, max(ng, nb))
             val minC = min(nr, min(ng, nb))
             val chroma = maxC - minC
 
-            // Only whiten neutral bright paper (never wash out colored stamps, ink, or signatures!)
-            if (stretchWhitePoint && nl >= whiteThresh && chroma < 38) {
+            // Whiten neutral bright paper & neutralize warm indoor tint (protects colored ink/stamps!)
+            if (stretchWhitePoint && nl >= whiteThresh && chroma < 48) {
                 val t = ((nl - whiteThresh).toFloat() / (255 - whiteThresh).coerceAtLeast(1)) * strength
-                val chromaProtect = 1f - (chroma / 38f)
+                val chromaProtect = 1f - (chroma / 48f)
                 val wb = (t * chromaProtect).coerceIn(0f, 1f)
                 nr = (nr + (255 - nr) * wb).toInt().coerceIn(0, 255)
                 ng = (ng + (255 - ng) * wb).toInt().coerceIn(0, 255)
@@ -696,8 +792,8 @@ object ImageProcessor {
         }
 
         val radius = max(12, min(w, h) / 24)
-        // Sauvola parameter k controls sensitivity; tuned for crisp dark ink & spotless white paper
-        val k = (0.14 + 0.14 * intensity.coerceIn(0.2f, 1.3f))
+        // Sauvola parameter k tuned to preserve faint receipts & thin Bengali matras
+        val k = (0.08 + 0.10 * intensity.coerceIn(0.2f, 1.3f))
         val rDynamic = 128.0
 
         for (y in 0 until h) {
@@ -848,18 +944,25 @@ object ImageProcessor {
                 var sumB = bC
                 var count = 1
 
-                val neighbors = intArrayOf(src[idx - w], src[idx + w], src[idx - 1], src[idx + 1])
-                for (n in neighbors) {
-                    val rN = (n shr 16) and 0xFF
-                    val gN = (n shr 8) and 0xFF
-                    val bN = n and 0xFF
-                    val diff = max(abs(rN - rC), max(abs(gN - gC), abs(bN - bC)))
-                    if (diff <= edgeCutoff) {
-                        sumR += rN
-                        sumG += gN
-                        sumB += bN
-                        count++
-                    }
+                val n0 = src[idx - w]
+                val r0 = (n0 shr 16) and 0xFF; val g0 = (n0 shr 8) and 0xFF; val b0 = n0 and 0xFF
+                if (max(abs(r0 - rC), max(abs(g0 - gC), abs(b0 - bC))) <= edgeCutoff) {
+                    sumR += r0; sumG += g0; sumB += b0; count++
+                }
+                val n1 = src[idx + w]
+                val r1 = (n1 shr 16) and 0xFF; val g1 = (n1 shr 8) and 0xFF; val b1 = n1 and 0xFF
+                if (max(abs(r1 - rC), max(abs(g1 - gC), abs(b1 - bC))) <= edgeCutoff) {
+                    sumR += r1; sumG += g1; sumB += b1; count++
+                }
+                val n2 = src[idx - 1]
+                val r2 = (n2 shr 16) and 0xFF; val g2 = (n2 shr 8) and 0xFF; val b2 = n2 and 0xFF
+                if (max(abs(r2 - rC), max(abs(g2 - gC), abs(b2 - bC))) <= edgeCutoff) {
+                    sumR += r2; sumG += g2; sumB += b2; count++
+                }
+                val n3 = src[idx + 1]
+                val r3 = (n3 shr 16) and 0xFF; val g3 = (n3 shr 8) and 0xFF; val b3 = n3 and 0xFF
+                if (max(abs(r3 - rC), max(abs(g3 - gC), abs(b3 - bC))) <= edgeCutoff) {
+                    sumR += r3; sumG += g3; sumB += b3; count++
                 }
                 if (count > 1) {
                     val r = (rC + ((sumR / count) - rC) * mix).toInt().coerceIn(0, 255)

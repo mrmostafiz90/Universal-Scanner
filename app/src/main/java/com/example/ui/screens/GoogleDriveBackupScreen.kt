@@ -125,6 +125,8 @@ fun GoogleDriveBackupScreen(
                     val pi = res.pendingIntent
                     if (pi != null) {
                         consentLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                    } else {
+                        viewModel.postMessage(strings.errGoogleAuth)
                     }
                 } else {
                     val token = res.accessToken

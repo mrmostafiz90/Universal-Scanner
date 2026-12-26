@@ -9,12 +9,10 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 
 val DisplayFontFamily = FontFamily(
-    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
     Font(R.font.noto_sans_bengali, FontWeight.Normal)
 )
 
 val BodyFontFamily = FontFamily(
-    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
     Font(R.font.noto_sans_bengali, FontWeight.Normal)
 )
 

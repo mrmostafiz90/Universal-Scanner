@@ -132,9 +132,16 @@ class OcrViewModel(
             val fullText = allPages.mapIndexed { idx, p ->
                 "--- Page ${idx + 1} ---\n${if (idx == _uiState.value.selectedPageIndex) _uiState.value.editableText else p.ocrText}"
             }.joinToString("\n\n")
-            val txtFile = repo.storage.newExportCacheFile("${docTitle.replace(" ", "_")}.txt")
-            withContext(Dispatchers.IO) { txtFile.writeText(fullText, Charsets.UTF_8) }
-            PdfPrintAndShareHelper.shareFile(context, txtFile, "text/plain", chooserTitle)
+            val safeName = com.example.core.FileStorageManager.sanitizeFileName(docTitle, "ocr_text")
+            val txtFile = repo.storage.newExportCacheFile("$safeName.txt")
+            val writeRes = withContext(Dispatchers.IO) { runCatching { txtFile.writeText(fullText, Charsets.UTF_8) } }
+            writeRes.onSuccess {
+                if (!PdfPrintAndShareHelper.shareFile(context, txtFile, "text/plain", chooserTitle)) {
+                    _uiState.update { it.copy(message = "Unable to open share sheet") }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(message = err.message ?: "Export failed") }
+            }
         }
     }
 
@@ -159,11 +166,22 @@ class OcrViewModel(
             )
             _uiState.update { it.copy(isRunning = false) }
             res.onSuccess { updated ->
-                val f = repo.getReadablePdfFile(updated) ?: return@onSuccess
-                val copy = repo.storage.newExportCacheFile("${updated.title}_searchable.pdf")
-                withContext(Dispatchers.IO) { f.copyTo(copy, overwrite = true) }
+                val f = repo.getReadablePdfFile(updated)
+                if (f == null) {
+                    _uiState.update { it.copy(message = "PDF file not found") }
+                    return@onSuccess
+                }
+                val safeName = com.example.core.FileStorageManager.sanitizeFileName(updated.title, "searchable")
+                val copy = repo.storage.newExportCacheFile("${safeName}_searchable.pdf")
+                val copyRes = withContext(Dispatchers.IO) { runCatching { f.copyTo(copy, overwrite = true) } }
                 if (updated.isEncrypted) repo.storage.secureDeleteFile(f)
-                PdfPrintAndShareHelper.shareFile(context, copy, "application/pdf", chooserTitle)
+                copyRes.onSuccess {
+                    if (!PdfPrintAndShareHelper.shareFile(context, copy, "application/pdf", chooserTitle)) {
+                        _uiState.update { it.copy(message = "Unable to open share sheet") }
+                    }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(message = err.message ?: "Export failed") }
+                }
             }.onFailure { err ->
                 _uiState.update { it.copy(message = err.message) }
             }

@@ -148,6 +148,15 @@ class FileStorageManager(private val context: Context) {
     }
 
     companion object {
+        fun sanitizeFileName(raw: String, fallback: String = "document"): String {
+            val cleaned = raw
+                .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .replace("..", "_")
+                .replace(Regex("\\s+"), "_")
+                .trim('_', '.', ' ')
+            return cleaned.take(80).ifBlank { fallback }
+        }
+
         fun formatBytes(bytes: Long): String {
             if (bytes < 1024) return "$bytes B"
             val kb = bytes / 1024.0

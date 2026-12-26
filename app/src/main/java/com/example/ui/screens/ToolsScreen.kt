@@ -240,7 +240,8 @@ fun ToolsScreen(
                 docs = docs,
                 onDismiss = { activeModal = null }
             ) { doc, extra1, _, _ ->
-                viewModel.splitPdf(doc, extra1.ifBlank { "1" }, "${doc.title} ($extra1)") { id ->
+                val range = extra1.ifBlank { "1" }
+                viewModel.splitPdf(doc, range, "${doc.title} ($range)") { id ->
                     viewModel.postMessage(strings.toolsSplitSuccess)
                     onOpenDocumentPdf(id)
                 }
@@ -288,6 +289,8 @@ fun ToolsScreen(
             ) { doc, password, _, _ ->
                 if (password.isNotBlank()) {
                     viewModel.protectOrWatermarkPdf(doc, "", false, password) { id -> onOpenDocumentPdf(id) }
+                } else {
+                    viewModel.postMessage(strings.pdfPasswordHint)
                 }
             }
         }

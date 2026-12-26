@@ -241,7 +241,12 @@ class MainViewModel(
                 docId = docId,
                 newImageFiles = files,
                 defaultAdjustments = ImageAdjustments(filterType = s.defaultFilter),
-                autoCrop = s.autoCrop
+                autoCrop = s.autoCrop,
+                exportOptions = PdfExportOptions(
+                    pageSize = s.defaultPageSize,
+                    quality = s.defaultQuality,
+                    searchableOcr = true
+                )
             )
             _uiState.update { it.copy(isBusy = false, busyMessage = null) }
             refreshStorageMetrics()
@@ -346,8 +351,13 @@ class MainViewModel(
     // Export & Share helpers
     fun exportDocumentToDownloads(context: Context, doc: DocumentEntity, successMsg: (String) -> String) {
         viewModelScope.launch {
-            val file = repo.getReadablePdfFile(doc) ?: return@launch
-            val outName = "${doc.title.replace(" ", "_")}.pdf"
+            val file = repo.getReadablePdfFile(doc)
+            if (file == null) {
+                postMessage("PDF file not found")
+                return@launch
+            }
+            val safeName = com.example.core.FileStorageManager.sanitizeFileName(doc.title, "scanpro_document")
+            val outName = "$safeName.pdf"
             val res = withContext(Dispatchers.IO) {
                 PdfPrintAndShareHelper.saveToDownloads(context, file, outName, "application/pdf")
             }
@@ -359,11 +369,22 @@ class MainViewModel(
 
     fun shareDocumentAsPdf(context: Context, doc: DocumentEntity, chooserTitle: String) {
         viewModelScope.launch {
-            val file = repo.getReadablePdfFile(doc) ?: return@launch
-            val shareCopy = repo.storage.newExportCacheFile("${doc.title}.pdf")
-            withContext(Dispatchers.IO) { file.copyTo(shareCopy, overwrite = true) }
+            val file = repo.getReadablePdfFile(doc)
+            if (file == null) {
+                postMessage("PDF file not found")
+                return@launch
+            }
+            val safeName = com.example.core.FileStorageManager.sanitizeFileName(doc.title, "scanpro_document")
+            val shareCopy = repo.storage.newExportCacheFile("$safeName.pdf")
+            val copyRes = withContext(Dispatchers.IO) {
+                runCatching { file.copyTo(shareCopy, overwrite = true) }
+            }
             if (doc.isEncrypted) repo.storage.secureDeleteFile(file)
-            PdfPrintAndShareHelper.shareFile(context, shareCopy, "application/pdf", chooserTitle)
+            copyRes.onSuccess {
+                if (!PdfPrintAndShareHelper.shareFile(context, shareCopy, "application/pdf", chooserTitle)) {
+                    postMessage("Unable to open share sheet")
+                }
+            }.onFailure { postMessage(it.message ?: "Share failed") }
         }
     }
 
@@ -373,29 +394,38 @@ class MainViewModel(
             val file = repo.getReadablePdfFile(doc)
             if (file == null) {
                 _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                postMessage("PDF file not found")
                 return@launch
             }
             val fmt = if (asPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
             val mime = if (asPng) "image/png" else "image/jpeg"
-            val res = repo.pdfEngine.exportPdfToImages(file, fmt, doc.title)
+            val safeBase = com.example.core.FileStorageManager.sanitizeFileName(doc.title, "page")
+            val res = repo.pdfEngine.exportPdfToImages(file, fmt, safeBase)
             if (doc.isEncrypted) repo.storage.secureDeleteFile(file)
             _uiState.update { it.copy(isBusy = false, busyMessage = null) }
             res.onSuccess { images ->
-                PdfPrintAndShareHelper.shareMultipleFiles(context, images, mime, chooserTitle)
+                if (!PdfPrintAndShareHelper.shareMultipleFiles(context, images, mime, chooserTitle)) {
+                    postMessage("Unable to share images")
+                }
             }.onFailure { postMessage(it.message ?: "Image export failed") }
         }
     }
 
     fun shareBulkDocuments(context: Context, docs: List<DocumentEntity>, chooserTitle: String) {
         viewModelScope.launch {
-            val files = docs.mapNotNull { doc ->
-                val f = repo.getReadablePdfFile(doc) ?: return@mapNotNull null
-                val copy = repo.storage.newExportCacheFile("${doc.title}.pdf")
-                withContext(Dispatchers.IO) { f.copyTo(copy, overwrite = true) }
+            val files = docs.mapIndexedNotNull { idx, doc ->
+                val f = repo.getReadablePdfFile(doc) ?: return@mapIndexedNotNull null
+                val safeName = com.example.core.FileStorageManager.sanitizeFileName(doc.title, "doc_${idx + 1}")
+                val copy = repo.storage.newExportCacheFile("${safeName}_${idx + 1}.pdf")
+                val ok = withContext(Dispatchers.IO) { runCatching { f.copyTo(copy, overwrite = true) }.isSuccess }
                 if (doc.isEncrypted) repo.storage.secureDeleteFile(f)
-                copy
+                if (ok) copy else null
             }
-            PdfPrintAndShareHelper.shareMultipleFiles(context, files, "application/pdf", chooserTitle)
+            if (files.isEmpty()) {
+                postMessage("No readable PDF files found")
+            } else if (!PdfPrintAndShareHelper.shareMultipleFiles(context, files, "application/pdf", chooserTitle)) {
+                postMessage("Unable to open share sheet")
+            }
         }
     }
 
@@ -408,6 +438,12 @@ class MainViewModel(
                 val f = repo.getReadablePdfFile(doc) ?: return@mapNotNull null
                 if (doc.isEncrypted) tempCopies.add(f)
                 f
+            }
+            if (inputs.size < 2) {
+                tempCopies.forEach { repo.storage.secureDeleteFile(it) }
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                postMessage("At least two readable PDFs are required")
+                return@launch
             }
             val out = repo.storage.newExportCacheFile("merged_${System.currentTimeMillis()}.pdf")
             val res = repo.pdfEngine.mergePdfs(inputs, out)
@@ -497,7 +533,8 @@ class MainViewModel(
                 val created = repo.registerGeneratedPdfDocument(
                     title = if (password.isNotBlank()) "${doc.title} (Protected)" else "${doc.title} (Stamped)",
                     pdfFile = out,
-                    isPasswordProtected = password.isNotBlank()
+                    isPasswordProtected = password.isNotBlank(),
+                    fallbackPageCount = doc.pageCount
                 )
                 repo.storage.secureDeleteFile(out)
                 _uiState.update { it.copy(isBusy = false, busyMessage = null) }
