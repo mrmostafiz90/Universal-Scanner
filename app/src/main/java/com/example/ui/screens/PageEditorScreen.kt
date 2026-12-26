@@ -1,6 +1,6 @@
 package com.example.ui.screens
 
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,18 +64,26 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -86,6 +95,7 @@ import com.example.ui.components.PdfExportConfigDialog
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.PageEditorViewModel
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,7 +118,13 @@ fun PageEditorScreen(
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val settings by mainViewModel.settings.collectAsStateWithLifecycle()
 
-    BackHandler(onBack = onBack)
+    val currentPage = pages.getOrNull(uiState.currentPageIndex)
+
+    fun saveAndGoBack() {
+        vm.saveIfDirtyAndRun(currentPage) { onBack() }
+    }
+
+    BackHandler(onBack = { saveAndGoBack() })
 
     LaunchedEffect(pages) {
         vm.onPagesUpdated(pages)
@@ -122,7 +138,6 @@ fun PageEditorScreen(
         }
     }
 
-    val currentPage = pages.getOrNull(uiState.currentPageIndex)
     var activeSubPanel by remember { mutableStateOf("filters") } // "filters", "adjust", "crop"
     var showExportDialog by remember { mutableStateOf(false) }
 
@@ -143,13 +158,17 @@ fun PageEditorScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = { saveAndGoBack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.back)
                     }
                 },
                 actions = {
                     IconButton(
-                        onClick = { onOpenOcr(docId, uiState.currentPageIndex) },
+                        onClick = {
+                            vm.saveIfDirtyAndRun(currentPage) {
+                                onOpenOcr(docId, uiState.currentPageIndex)
+                            }
+                        },
                         modifier = Modifier.testTag("editor_ocr_btn")
                     ) {
                         Icon(Icons.Filled.TextSnippet, contentDescription = strings.editorRunOcr)
@@ -172,7 +191,7 @@ fun PageEditorScreen(
                 .padding(innerPadding)
                 .navigationBarsPadding()
         ) {
-            // Main Preview / Cropper Canvas
+            // Main Preview / Precision Corner Cropper Canvas
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -182,17 +201,17 @@ fun PageEditorScreen(
                 contentAlignment = Alignment.Center
             ) {
                 if (uiState.isCropMode && currentPage != null) {
-                    val origBmp = remember(currentPage.originalImagePath) {
-                        BitmapFactory.decodeFile(currentPage.originalImagePath)
-                    }
-                    if (origBmp != null) {
+                    val cropBmp = uiState.cropperSourceBitmap
+                    if (cropBmp != null) {
                         InteractiveCornerCropper(
-                            bitmap = origBmp,
+                            bitmap = cropBmp,
                             quad = uiState.workingAdjustments.cropQuad,
                             onQuadChanged = { nextQuad ->
                                 vm.setCropQuad(currentPage, nextQuad)
                             }
                         )
+                    } else {
+                        CircularProgressIndicator()
                     }
                 } else {
                     val shownBmp = if (uiState.isShowingOriginal) {
@@ -224,7 +243,7 @@ fun PageEditorScreen(
                     // Before/After hint chip
                     Surface(
                         shape = RoundedCornerShape(16.dp),
-                        color = Color.Black.copy(alpha = 0.55f),
+                        color = Color.Black.copy(alpha = 0.58f),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(8.dp)
@@ -235,7 +254,11 @@ fun PageEditorScreen(
                         ) {
                             Icon(Icons.Filled.Compare, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(strings.editorBeforeAfterHint, color = Color.White, style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                text = if (uiState.isShowingOriginal) strings.filterName(FilterType.ORIGINAL) else strings.editorBeforeAfterHint,
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall
+                            )
                         }
                     }
                 }
@@ -252,7 +275,7 @@ fun PageEditorScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    itemsIndexed(pages, key = { _, p -> p.id }) { idx, p ->
+                    itemsIndexed(pages, key = { _, p -> p.id }) { idx, _ ->
                         val active = idx == uiState.currentPageIndex
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -266,24 +289,30 @@ fun PageEditorScreen(
                                 .clickable { vm.selectPage(idx, pages) }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (active && idx > 0) {
-                                    IconButton(
-                                        onClick = { vm.movePage(pages, idx, idx - 1) },
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Filled.ArrowLeft, contentDescription = strings.editorReorderPages)
+                                    IconButton(onClick = { vm.movePage(pages, idx, idx - 1) }) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.ArrowLeft,
+                                            contentDescription = strings.editorReorderPages,
+                                            modifier = Modifier.size(20.dp)
+                                        )
                                     }
                                 }
-                                Text("${idx + 1}", style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    text = "${idx + 1}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
                                 if (active && idx < pages.lastIndex) {
-                                    IconButton(
-                                        onClick = { vm.movePage(pages, idx, idx + 1) },
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Filled.ArrowRight, contentDescription = strings.editorReorderPages)
+                                    IconButton(onClick = { vm.movePage(pages, idx, idx + 1) }) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.ArrowRight,
+                                            contentDescription = strings.editorReorderPages,
+                                            modifier = Modifier.size(20.dp)
+                                        )
                                     }
                                 }
                             }
@@ -347,7 +376,7 @@ fun PageEditorScreen(
                                             .clip(RoundedCornerShape(10.dp))
                                             .clickable {
                                                 currentPage?.let { p ->
-                                                    vm.updateAdjustments(p) { it.copy(filterType = filter) }
+                                                    vm.updateAdjustments(p, debounceMs = 0L) { it.copy(filterType = filter) }
                                                 }
                                             }
                                             .testTag("filter_chip_${filter.name}")
@@ -388,7 +417,7 @@ fun PageEditorScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(170.dp)
+                                    .height(176.dp)
                                     .verticalScroll(rememberScrollState())
                                     .padding(horizontal = 16.dp, vertical = 6.dp)
                             ) {
@@ -427,7 +456,7 @@ fun PageEditorScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         item {
-                            EditorToolbarBtn(Icons.Filled.Crop, strings.editorCrop) {
+                            EditorToolbarBtn(Icons.Filled.Crop, strings.editorCrop, active = activeSubPanel == "crop") {
                                 val next = !uiState.isCropMode
                                 vm.toggleCropMode(next)
                                 activeSubPanel = if (next) "crop" else "filters"
@@ -439,13 +468,13 @@ fun PageEditorScreen(
                             }
                         }
                         item {
-                            EditorToolbarBtn(Icons.Filled.FilterBAndW, strings.editorFilters) {
+                            EditorToolbarBtn(Icons.Filled.FilterBAndW, strings.editorFilters, active = activeSubPanel == "filters") {
                                 vm.toggleCropMode(false)
                                 activeSubPanel = "filters"
                             }
                         }
                         item {
-                            EditorToolbarBtn(Icons.Filled.Tune, strings.editorAdjust) {
+                            EditorToolbarBtn(Icons.Filled.Tune, strings.editorAdjust, active = activeSubPanel == "adjust") {
                                 vm.toggleCropMode(false)
                                 activeSubPanel = "adjust"
                             }
@@ -457,7 +486,7 @@ fun PageEditorScreen(
                         }
                         item {
                             EditorToolbarBtn(Icons.Filled.AddAPhoto, strings.editorAddPage) {
-                                onAddMorePages(docId)
+                                vm.saveIfDirtyAndRun(currentPage) { onAddMorePages(docId) }
                             }
                         }
                         if (pages.size > 1) {
@@ -504,30 +533,45 @@ private fun AdjustmentSlider(
 
 @Composable
 private fun EditorToolbarBtn(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     label: String,
+    active: Boolean = false,
     onClick: () -> Unit
 ) {
+    val tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Icon(icon, contentDescription = label, modifier = Modifier.size(20.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall)
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = tint, maxLines = 1)
     }
 }
 
+/**
+ * CamScanner-grade interactive corner & edge cropper:
+ * - 4 corner handles + 4 edge midpoint handles for fast perspective & straight-edge tuning
+ * - Dark exterior scrim + rule-of-thirds interior guide grid
+ * - Live 2.5x Magnifier Loupe with crosshair above finger while dragging
+ * - Never suffers stale closure bugs (rememberUpdatedState)
+ */
 @Composable
 private fun InteractiveCornerCropper(
-    bitmap: android.graphics.Bitmap,
+    bitmap: Bitmap,
     quad: CropQuad,
     onQuadChanged: (CropQuad) -> Unit
 ) {
-    var activeCorner by remember { mutableIntStateOf(-1) }
+    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+    var activeHandle by remember { mutableIntStateOf(-1) } // 0..3 corners, 4..7 edge midpoints (T,R,B,L)
     var workingQuad by remember(quad) { mutableStateOf(quad) }
+    val latestQuad by rememberUpdatedState(workingQuad)
+    val latestOnChanged by rememberUpdatedState(onQuadChanged)
 
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize(),
@@ -540,7 +584,7 @@ private fun InteractiveCornerCropper(
 
         Box(modifier = Modifier.size(imgW, imgH)) {
             Image(
-                bitmap = bitmap.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = null,
                 contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize()
@@ -548,63 +592,74 @@ private fun InteractiveCornerCropper(
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(Unit) {
+                    .pointerInput(bitmap) {
                         detectDragGestures(
                             onDragStart = { start ->
                                 val w = size.width.toFloat()
                                 val h = size.height.toFloat()
-                                val pts = listOf(
-                                    Offset(workingQuad.topLeft.x * w, workingQuad.topLeft.y * h),
-                                    Offset(workingQuad.topRight.x * w, workingQuad.topRight.y * h),
-                                    Offset(workingQuad.bottomRight.x * w, workingQuad.bottomRight.y * h),
-                                    Offset(workingQuad.bottomLeft.x * w, workingQuad.bottomLeft.y * h)
+                                val q = latestQuad
+                                val tl = Offset(q.topLeft.x * w, q.topLeft.y * h)
+                                val tr = Offset(q.topRight.x * w, q.topRight.y * h)
+                                val br = Offset(q.bottomRight.x * w, q.bottomRight.y * h)
+                                val bl = Offset(q.bottomLeft.x * w, q.bottomLeft.y * h)
+                                val handles = listOf(
+                                    tl, tr, br, bl,
+                                    Offset((tl.x + tr.x) / 2f, (tl.y + tr.y) / 2f), // top edge
+                                    Offset((tr.x + br.x) / 2f, (tr.y + br.y) / 2f), // right edge
+                                    Offset((br.x + bl.x) / 2f, (br.y + bl.y) / 2f), // bottom edge
+                                    Offset((bl.x + tl.x) / 2f, (bl.y + tl.y) / 2f)  // left edge
                                 )
-                                var minIdx = -1
-                                var minDist = 140f
-                                pts.forEachIndexed { idx, p ->
+                                var bestIdx = -1
+                                var bestDist = 140f
+                                handles.forEachIndexed { idx, p ->
                                     val d = hypot((p.x - start.x).toDouble(), (p.y - start.y).toDouble()).toFloat()
-                                    if (d < minDist) {
-                                        minDist = d
-                                        minIdx = idx
+                                    if (d < bestDist) {
+                                        bestDist = d
+                                        bestIdx = idx
                                     }
                                 }
-                                activeCorner = minIdx
+                                activeHandle = bestIdx
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
-                                if (activeCorner < 0) return@detectDragGestures
+                                val idx = activeHandle
+                                if (idx < 0) return@detectDragGestures
                                 val dx = dragAmount.x / size.width.toFloat()
                                 val dy = dragAmount.y / size.height.toFloat()
-                                workingQuad = when (activeCorner) {
-                                    0 -> workingQuad.copy(
-                                        topLeft = NormalizedPoint(
-                                            (workingQuad.topLeft.x + dx).coerceIn(0f, 0.48f),
-                                            (workingQuad.topLeft.y + dy).coerceIn(0f, 0.48f)
-                                        )
+                                val q = latestQuad
+                                fun clamp(p: NormalizedPoint): NormalizedPoint =
+                                    NormalizedPoint(p.x.coerceIn(0f, 1f), p.y.coerceIn(0f, 1f))
+                                workingQuad = when (idx) {
+                                    0 -> q.copy(topLeft = clamp(NormalizedPoint(q.topLeft.x + dx, q.topLeft.y + dy)))
+                                    1 -> q.copy(topRight = clamp(NormalizedPoint(q.topRight.x + dx, q.topRight.y + dy)))
+                                    2 -> q.copy(bottomRight = clamp(NormalizedPoint(q.bottomRight.x + dx, q.bottomRight.y + dy)))
+                                    3 -> q.copy(bottomLeft = clamp(NormalizedPoint(q.bottomLeft.x + dx, q.bottomLeft.y + dy)))
+                                    4 -> q.copy(
+                                        topLeft = clamp(NormalizedPoint(q.topLeft.x, q.topLeft.y + dy)),
+                                        topRight = clamp(NormalizedPoint(q.topRight.x, q.topRight.y + dy))
                                     )
-                                    1 -> workingQuad.copy(
-                                        topRight = NormalizedPoint(
-                                            (workingQuad.topRight.x + dx).coerceIn(0.52f, 1f),
-                                            (workingQuad.topRight.y + dy).coerceIn(0f, 0.48f)
-                                        )
+                                    5 -> q.copy(
+                                        topRight = clamp(NormalizedPoint(q.topRight.x + dx, q.topRight.y)),
+                                        bottomRight = clamp(NormalizedPoint(q.bottomRight.x + dx, q.bottomRight.y))
                                     )
-                                    2 -> workingQuad.copy(
-                                        bottomRight = NormalizedPoint(
-                                            (workingQuad.bottomRight.x + dx).coerceIn(0.52f, 1f),
-                                            (workingQuad.bottomRight.y + dy).coerceIn(0.52f, 1f)
-                                        )
+                                    6 -> q.copy(
+                                        bottomLeft = clamp(NormalizedPoint(q.bottomLeft.x, q.bottomLeft.y + dy)),
+                                        bottomRight = clamp(NormalizedPoint(q.bottomRight.x, q.bottomRight.y + dy))
                                     )
-                                    else -> workingQuad.copy(
-                                        bottomLeft = NormalizedPoint(
-                                            (workingQuad.bottomLeft.x + dx).coerceIn(0f, 0.48f),
-                                            (workingQuad.bottomLeft.y + dy).coerceIn(0.52f, 1f)
-                                        )
+                                    else -> q.copy(
+                                        topLeft = clamp(NormalizedPoint(q.topLeft.x + dx, q.topLeft.y)),
+                                        bottomLeft = clamp(NormalizedPoint(q.bottomLeft.x + dx, q.bottomLeft.y))
                                     )
                                 }
                             },
                             onDragEnd = {
-                                activeCorner = -1
-                                onQuadChanged(workingQuad)
+                                if (activeHandle >= 0) {
+                                    activeHandle = -1
+                                    latestOnChanged(latestQuad)
+                                }
+                            },
+                            onDragCancel = {
+                                activeHandle = -1
                             }
                         )
                     }
@@ -616,13 +671,107 @@ private fun InteractiveCornerCropper(
                 val br = Offset(workingQuad.bottomRight.x * w, workingQuad.bottomRight.y * h)
                 val bl = Offset(workingQuad.bottomLeft.x * w, workingQuad.bottomLeft.y * h)
 
-                val path = Path().apply {
+                // Exterior scrim
+                val scrimPath = Path().apply {
+                    fillType = PathFillType.EvenOdd
+                    addRect(Rect(0f, 0f, w, h))
                     moveTo(tl.x, tl.y); lineTo(tr.x, tr.y); lineTo(br.x, br.y); lineTo(bl.x, bl.y); close()
                 }
-                drawPath(path, color = Color(0xFF14B8A6), style = Stroke(width = 4f))
-                listOf(tl, tr, br, bl).forEach { pt ->
-                    drawCircle(color = Color.White, radius = 16f, center = pt)
-                    drawCircle(color = Color(0xFF0F766E), radius = 12f, center = pt)
+                drawPath(scrimPath, color = Color.Black.copy(alpha = 0.48f))
+
+                // Rule-of-thirds interior perspective grid
+                fun lerp(a: Offset, b: Offset, t: Float) = Offset(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+                val gridCol = Color.White.copy(alpha = 0.35f)
+                for (i in 1..2) {
+                    val t = i / 3f
+                    drawLine(gridCol, lerp(tl, tr, t), lerp(bl, br, t), strokeWidth = 1.4f)
+                    drawLine(gridCol, lerp(tl, bl, t), lerp(tr, br, t), strokeWidth = 1.4f)
+                }
+
+                // Crop border outline
+                val borderPath = Path().apply {
+                    moveTo(tl.x, tl.y); lineTo(tr.x, tr.y); lineTo(br.x, br.y); lineTo(bl.x, bl.y); close()
+                }
+                drawPath(borderPath, color = Color(0xFF2DD4BF), style = Stroke(width = 4.5f))
+
+                // Edge midpoint handles (subtle pill bars)
+                val edgeMids = listOf(
+                    Triple(lerp(tl, tr, 0.5f), tl, tr),
+                    Triple(lerp(tr, br, 0.5f), tr, br),
+                    Triple(lerp(br, bl, 0.5f), br, bl),
+                    Triple(lerp(bl, tl, 0.5f), bl, tl)
+                )
+                edgeMids.forEachIndexed { i, (mid, p1, p2) ->
+                    val segLen = hypot((p2.x - p1.x).toDouble(), (p2.y - p1.y).toDouble()).toFloat().coerceAtLeast(1f)
+                    val ux = (p2.x - p1.x) / segLen * 18f
+                    val uy = (p2.y - p1.y) / segLen * 18f
+                    val c = if (activeHandle == i + 4) Color(0xFFFDE047) else Color.White
+                    drawLine(c, Offset(mid.x - ux, mid.y - uy), Offset(mid.x + ux, mid.y + uy), strokeWidth = 8f, cap = StrokeCap.Round)
+                }
+
+                // Corner handles
+                val corners = listOf(tl, tr, br, bl)
+                corners.forEachIndexed { idx, pt ->
+                    val isActive = idx == activeHandle
+                    drawCircle(color = Color.White, radius = if (isActive) 22f else 17f, center = pt)
+                    drawCircle(
+                        color = if (isActive) Color(0xFF0D9488) else Color(0xFF0F766E),
+                        radius = if (isActive) 16f else 12f,
+                        center = pt
+                    )
+                }
+
+                // Real-time 2.5x Magnifier Loupe when dragging a corner handle
+                if (activeHandle in 0..3) {
+                    val normPt = when (activeHandle) {
+                        0 -> workingQuad.topLeft
+                        1 -> workingQuad.topRight
+                        2 -> workingQuad.bottomRight
+                        else -> workingQuad.bottomLeft
+                    }
+                    val targetPx = corners[activeHandle]
+                    val loupeRadius = 74f
+                    val loupeCenter = Offset(
+                        x = targetPx.x.coerceIn(loupeRadius + 8f, (w - loupeRadius - 8f).coerceAtLeast(loupeRadius + 8f)),
+                        y = if (targetPx.y > h * 0.35f) targetPx.y - loupeRadius - 64f else targetPx.y + loupeRadius + 64f
+                    )
+
+                    val cropRadiusSrcX = (bitmap.width * 0.08f).roundToInt().coerceIn(20, bitmap.width / 2)
+                    val cropRadiusSrcY = (bitmap.height * 0.08f).roundToInt().coerceIn(20, bitmap.height / 2)
+                    val srcCx = (normPt.x * bitmap.width).roundToInt()
+                    val srcCy = (normPt.y * bitmap.height).roundToInt()
+                    val sx = (srcCx - cropRadiusSrcX).coerceIn(0, (bitmap.width - 1).coerceAtLeast(0))
+                    val sy = (srcCy - cropRadiusSrcY).coerceIn(0, (bitmap.height - 1).coerceAtLeast(0))
+                    val sw = (cropRadiusSrcX * 2).coerceAtMost(bitmap.width - sx).coerceAtLeast(1)
+                    val sh = (cropRadiusSrcY * 2).coerceAtMost(bitmap.height - sy).coerceAtLeast(1)
+
+                    val circleClip = Path().apply {
+                        addOval(Rect(loupeCenter.x - loupeRadius, loupeCenter.y - loupeRadius, loupeCenter.x + loupeRadius, loupeCenter.y + loupeRadius))
+                    }
+                    clipPath(circleClip) {
+                        drawImage(
+                            image = imageBitmap,
+                            srcOffset = IntOffset(sx, sy),
+                            srcSize = IntSize(sw, sh),
+                            dstOffset = IntOffset((loupeCenter.x - loupeRadius).roundToInt(), (loupeCenter.y - loupeRadius).roundToInt()),
+                            dstSize = IntSize((loupeRadius * 2).roundToInt(), (loupeRadius * 2).roundToInt())
+                        )
+                    }
+                    drawCircle(color = Color.White, radius = loupeRadius, center = loupeCenter, style = Stroke(width = 5f))
+                    drawCircle(color = Color(0xFF0F766E), radius = loupeRadius + 2f, center = loupeCenter, style = Stroke(width = 2f))
+                    // Precision crosshair inside loupe
+                    drawLine(
+                        Color(0xFF2DD4BF),
+                        Offset(loupeCenter.x - 18f, loupeCenter.y),
+                        Offset(loupeCenter.x + 18f, loupeCenter.y),
+                        strokeWidth = 2.5f
+                    )
+                    drawLine(
+                        Color(0xFF2DD4BF),
+                        Offset(loupeCenter.x, loupeCenter.y - 18f),
+                        Offset(loupeCenter.x, loupeCenter.y + 18f),
+                        strokeWidth = 2.5f
+                    )
                 }
             }
         }

@@ -83,4 +83,97 @@ class ScanProCoreTests {
         }
         src.recycle()
     }
+
+    @Test
+    fun testEdgeDetectorRejectsNoiseAndDetectsTiltedPaper() {
+        val w = 240
+        val h = 320
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Dark desk background with small bright noise dot
+        bmp.eraseColor(Color.rgb(50, 55, 62))
+        for (y in 8..16) {
+            for (x in 8..16) bmp.setPixel(x, y, Color.WHITE)
+        }
+        // Bright document sheet with slightly uneven shadow gradient
+        for (y in 44 until 276) {
+            val inset = ((y - 44) * 0.04f).toInt()
+            for (x in (34 + inset) until (208 - inset)) {
+                val shade = (242 - ((y - 44) * 40 / 232)).coerceIn(180, 245)
+                bmp.setPixel(x, y, Color.rgb(shade, shade, shade))
+            }
+        }
+        // Draw dark text bars inside document so interior gradients don't hijack corners
+        for (row in listOf(80, 110, 140, 170, 210)) {
+            for (y in row until row + 6) {
+                for (x in 55 until 185) bmp.setPixel(x, y, Color.rgb(25, 25, 25))
+            }
+        }
+
+        val res = DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 220)
+        assertTrue(res.isDocumentDetected)
+        assertTrue(res.confidence >= 0.45f)
+        assertTrue(DocumentEdgeDetector.isValidDocumentQuad(res.quad))
+        // Corners should sit close to document boundaries (ignoring the 8..16 noise spot)
+        assertTrue(res.quad.topLeft.x in 0.08f..0.24f)
+        assertTrue(res.quad.topLeft.y in 0.08f..0.24f)
+        assertTrue(res.quad.bottomRight.x in 0.76f..0.94f)
+        assertTrue(res.quad.bottomRight.y in 0.76f..0.94f)
+        bmp.recycle()
+    }
+
+    @Test
+    fun testShadowRemovalAndSauvolaBwKeepTextCrisp() {
+        val w = 200
+        val h = 240
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // Left half brightly lit paper (235), right half shadowed paper (125)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val bg = if (x < w / 2) 235 else 125
+                bmp.setPixel(x, y, Color.rgb(bg, bg, bg))
+            }
+        }
+        // Dark ink stripe in both bright & shadowed regions
+        for (y in 100 until 118) {
+            for (x in 20 until 180) bmp.setPixel(x, y, Color.rgb(20, 20, 20))
+        }
+
+        val clear = ImageProcessor.applyAdjustments(bmp, ImageAdjustments(filterType = FilterType.DOCUMENT_CLEAR))
+        val brightPaperLum = Color.red(clear.getPixel(40, 40))
+        val shadowedPaperLum = Color.red(clear.getPixel(160, 40))
+        val shadowedInkLum = Color.red(clear.getPixel(150, 108))
+        assertTrue("Shadowed paper should be brightened: $shadowedPaperLum", shadowedPaperLum > 200)
+        assertTrue("Paper should remain uniform: bright=$brightPaperLum shadow=$shadowedPaperLum", kotlin.math.abs(brightPaperLum - shadowedPaperLum) < 40)
+        assertTrue("Ink in shadow must stay dark: $shadowedInkLum", shadowedInkLum < 95)
+
+        val bw = ImageProcessor.applyAdjustments(bmp, ImageAdjustments(filterType = FilterType.BLACK_WHITE))
+        assertTrue("Sauvola shadowed paper must be white", Color.red(bw.getPixel(160, 40)) > 230)
+        assertTrue("Sauvola shadowed ink must be black", Color.red(bw.getPixel(150, 108)) < 40)
+
+        val ocrReady = ImageProcessor.prepareForOcr(bmp)
+        assertTrue("OCR prep must add quiet white border padding", ocrReady.width > bmp.width && ocrReady.height > bmp.height)
+
+        clear.recycle()
+        bw.recycle()
+        ocrReady.recycle()
+        bmp.recycle()
+    }
+
+    @Test
+    fun testQuadOrderingAndSmoothing() {
+        val scrambled = CropQuad(
+            topLeft = NormalizedPoint(0.9f, 0.9f),
+            topRight = NormalizedPoint(0.1f, 0.8f),
+            bottomRight = NormalizedPoint(0.15f, 0.12f),
+            bottomLeft = NormalizedPoint(0.88f, 0.1f)
+        )
+        val ordered = DocumentEdgeDetector.orderQuadClockwise(scrambled)
+        assertEquals(0.15f, ordered.topLeft.x, 0.01f)
+        assertEquals(0.88f, ordered.topRight.x, 0.01f)
+        assertEquals(0.9f, ordered.bottomRight.x, 0.01f)
+        assertEquals(0.1f, ordered.bottomLeft.x, 0.01f)
+
+        val smoothed = DocumentEdgeDetector.smoothQuad(DocumentEdgeDetector.defaultInsetQuad(), ordered, alpha = 0.5f)
+        assertTrue(smoothed.topLeft.x > 0.08f && smoothed.topLeft.x < 0.15f)
+    }
 }

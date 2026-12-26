@@ -96,19 +96,20 @@ class DocumentRepository(
             sourceFiles.forEachIndexed { idx, srcFile ->
                 val pageId = UUID.randomUUID().toString()
                 val origDest = storage.newOriginalPageFile(docId, pageId)
-                srcFile.copyTo(origDest, overwrite = true)
+                val normalized = ImageProcessor.copyWithNormalizedOrientation(srcFile, origDest, maxLongEdge = 2800)
+                if (!normalized) error("Failed to decode image")
 
-                val bmp = ImageProcessor.decodeSampledBitmap(origDest.absolutePath, 2200)
+                val bmp = ImageProcessor.decodeSampledBitmap(origDest.absolutePath, 2400)
                     ?: error("Failed to decode image")
                 val detectedQuad = if (autoCrop) {
-                    DocumentEdgeDetector.detectFromBitmap(bmp).quad
+                    DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 280).quad
                 } else {
                     defaultAdjustments.cropQuad
                 }
                 val adj = defaultAdjustments.copy(cropQuad = detectedQuad)
-                val processed = ImageProcessor.applyAdjustments(bmp, adj)
+                val processed = ImageProcessor.applyAdjustments(bmp, adj, maxOutputLongEdge = 2400)
                 val procDest = storage.newProcessedPageFile(docId, pageId)
-                storage.saveBitmapAtomic(processed, procDest, Bitmap.CompressFormat.JPEG, 92)
+                storage.saveBitmapAtomic(processed, procDest, Bitmap.CompressFormat.JPEG, 95)
                 val thumb = storage.saveThumbnail(processed, pageId)
 
                 val entity = PageEntity(
@@ -247,11 +248,11 @@ class DocumentRepository(
         newAdjustments: ImageAdjustments
     ): Result<PageEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            val orig = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 2200)
+            val orig = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 2400)
                 ?: error("Original page image missing")
-            val processed = ImageProcessor.applyAdjustments(orig, newAdjustments)
+            val processed = ImageProcessor.applyAdjustments(orig, newAdjustments, maxOutputLongEdge = 2400)
             val procFile = File(page.processedImagePath)
-            storage.saveBitmapAtomic(processed, procFile, Bitmap.CompressFormat.JPEG, 92)
+            storage.saveBitmapAtomic(processed, procFile, Bitmap.CompressFormat.JPEG, 95)
             val thumb = storage.saveThumbnail(processed, page.id)
 
             val updated = page.copy(
@@ -287,15 +288,20 @@ class DocumentRepository(
             newImageFiles.forEach { src ->
                 val pageId = UUID.randomUUID().toString()
                 val origDest = storage.newOriginalPageFile(docId, pageId)
-                src.copyTo(origDest, overwrite = true)
+                val normalized = ImageProcessor.copyWithNormalizedOrientation(src, origDest, maxLongEdge = 2800)
+                if (!normalized) error("Invalid image")
 
-                val bmp = ImageProcessor.decodeSampledBitmap(origDest.absolutePath, 2200)
+                val bmp = ImageProcessor.decodeSampledBitmap(origDest.absolutePath, 2400)
                     ?: error("Invalid image")
-                val quad = if (autoCrop) DocumentEdgeDetector.detectFromBitmap(bmp).quad else defaultAdjustments.cropQuad
+                val quad = if (autoCrop) {
+                    DocumentEdgeDetector.detectFromBitmap(bmp, targetWidth = 280).quad
+                } else {
+                    defaultAdjustments.cropQuad
+                }
                 val adj = defaultAdjustments.copy(cropQuad = quad)
-                val proc = ImageProcessor.applyAdjustments(bmp, adj)
+                val proc = ImageProcessor.applyAdjustments(bmp, adj, maxOutputLongEdge = 2400)
                 val procDest = storage.newProcessedPageFile(docId, pageId)
-                storage.saveBitmapAtomic(proc, procDest, Bitmap.CompressFormat.JPEG, 92)
+                storage.saveBitmapAtomic(proc, procDest, Bitmap.CompressFormat.JPEG, 95)
                 val thumb = storage.saveThumbnail(proc, pageId)
 
                 added.add(
@@ -331,6 +337,11 @@ class DocumentRepository(
             val reindexed = remaining.mapIndexed { idx, p -> p.copy(pageIndex = idx) }
             pageDao.upsertPages(reindexed)
             if (reindexed.isNotEmpty()) {
+                val doc = documentDao.getDocumentById(page.documentId)
+                if (doc != null) {
+                    val combinedOcr = reindexed.joinToString("\n\n") { it.ocrText }.trim()
+                    documentDao.updateDocument(doc.copy(ocrSummaryText = combinedOcr, updatedAt = System.currentTimeMillis()))
+                }
                 rebuildPdfForDocument(page.documentId, PdfExportOptions())
             }
             Unit

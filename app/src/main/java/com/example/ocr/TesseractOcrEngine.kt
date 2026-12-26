@@ -3,7 +3,6 @@ package com.example.ocr
 import android.content.Context
 import android.graphics.Bitmap
 import com.example.core.FileStorageManager
-import com.example.data.model.FilterType
 import com.example.data.model.ImageAdjustments
 import com.example.data.model.OcrLanguage
 import com.example.data.model.OcrModelStatus
@@ -12,6 +11,7 @@ import com.googlecode.tesseract.android.TessBaseAPI
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -22,6 +22,7 @@ class TesseractOcrEngine(
     private val context: Context,
     private val storage: FileStorageManager
 ) {
+    private val json = Json { ignoreUnknownKeys = true }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -105,44 +106,101 @@ class TesseractOcrEngine(
         File(storage.tessdataDir, "$code.traineddata").delete()
     }
 
+    /**
+     * Recognizes text from the cleanest possible source: applies only crop + rotation
+     * from [adjustmentsJson] to [originalImagePath] (avoiding double-filtering artifacts
+     * that break thin Bengali matras/conjuncts), then runs dedicated OCR preprocessing.
+     */
+    suspend fun recognizeTextFromPage(
+        originalImagePath: String,
+        processedImagePath: String,
+        adjustmentsJson: String,
+        language: OcrLanguage
+    ): Result<String> = withContext(Dispatchers.Default) {
+        runCatching {
+            ensureBundledModelsExtracted()
+            verifyLanguagePacks(language)
+
+            val origExists = File(originalImagePath).exists()
+            val raw = if (origExists) {
+                val base = ImageProcessor.decodeSampledBitmap(originalImagePath, maxLongEdge = 2400)
+                    ?: error("Could not decode original page image")
+                val adj = runCatching { json.decodeFromString<ImageAdjustments>(adjustmentsJson) }
+                    .getOrDefault(ImageAdjustments())
+                val warped = if (adj.cropQuad.isFullFrame()) {
+                    base
+                } else {
+                    ImageProcessor.perspectiveWarp(base, adj.cropQuad, 2400).also {
+                        if (it !== base) base.recycle()
+                    }
+                }
+                ImageProcessor.rotateBitmap(warped, adj.rotationDegrees, recycleInput = true)
+            } else {
+                ImageProcessor.decodeSampledBitmap(processedImagePath, maxLongEdge = 2400)
+                    ?: error("Could not decode image for OCR")
+            }
+
+            val prepped = ImageProcessor.prepareForOcr(raw, maxLongEdge = 2400)
+            if (prepped !== raw) raw.recycle()
+
+            val recognized = try {
+                runTessApi(prepped, language.tessCode)
+            } finally {
+                prepped.recycle()
+            }
+            recognized.trim()
+        }
+    }
+
     suspend fun recognizeTextFromFile(
         imagePath: String,
         language: OcrLanguage
     ): Result<String> = withContext(Dispatchers.Default) {
         runCatching {
             ensureBundledModelsExtracted()
-            val requiredCodes = language.tessCode.split("+")
-            for (code in requiredCodes) {
-                val modelFile = File(storage.tessdataDir, "$code.traineddata")
-                if (!modelFile.exists() || modelFile.length() < 10_000L) {
-                    error("OCR language pack '$code' is not downloaded.")
-                }
-            }
+            verifyLanguagePacks(language)
 
-            val raw = ImageProcessor.decodeSampledBitmap(imagePath, maxLongEdge = 2000)
+            val raw = ImageProcessor.decodeSampledBitmap(imagePath, maxLongEdge = 2400)
                 ?: error("Could not decode image for OCR")
 
-            // Pre-enhance lightly if image is dark for higher Bengali/English recognition accuracy
-            val prepped = ImageProcessor.applyAdjustments(
-                raw,
-                ImageAdjustments(filterType = FilterType.DOCUMENT_CLEAR, intensity = 0.7f, sharpness = 0.35f),
-                maxOutputLongEdge = 2000
-            )
+            val prepped = ImageProcessor.prepareForOcr(raw, maxLongEdge = 2400)
             if (prepped !== raw) raw.recycle()
 
-            val recognized = runTessApi(prepped, language.tessCode)
-            prepped.recycle()
+            val recognized = try {
+                runTessApi(prepped, language.tessCode)
+            } finally {
+                prepped.recycle()
+            }
             recognized.trim()
+        }
+    }
+
+    private fun verifyLanguagePacks(language: OcrLanguage) {
+        val requiredCodes = language.tessCode.split("+")
+        for (code in requiredCodes) {
+            val modelFile = File(storage.tessdataDir, "$code.traineddata")
+            if (!modelFile.exists() || modelFile.length() < 10_000L) {
+                error("OCR language pack '$code' is not downloaded.")
+            }
         }
     }
 
     private fun runTessApi(bitmap: Bitmap, tessCode: String): String {
         val tess = TessBaseAPI()
         return try {
-            val initialized = tess.init(context.filesDir.absolutePath, tessCode)
+            val initialized = tess.init(
+                context.filesDir.absolutePath,
+                tessCode,
+                TessBaseAPI.OEM_LSTM_ONLY
+            )
             if (!initialized) {
-                error("Failed to initialize Tesseract for $tessCode")
+                // Fallback to default engine mode if LSTM init fails
+                if (!tess.init(context.filesDir.absolutePath, tessCode)) {
+                    error("Failed to initialize Tesseract for $tessCode")
+                }
             }
+            tess.setVariable("user_defined_dpi", "300")
+            tess.setVariable("preserve_interword_spaces", "1")
             tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
             tess.setImage(bitmap)
             tess.utF8Text ?: ""

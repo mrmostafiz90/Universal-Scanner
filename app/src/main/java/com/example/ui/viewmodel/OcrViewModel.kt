@@ -83,7 +83,12 @@ class OcrViewModel(
     fun runOcrCurrentPage(page: PageEntity) {
         viewModelScope.launch {
             _uiState.update { it.copy(isRunning = true, progressText = "OCR...") }
-            val res = ocrEngine.recognizeTextFromFile(page.processedImagePath, _uiState.value.selectedLanguage)
+            val res = ocrEngine.recognizeTextFromPage(
+                originalImagePath = page.originalImagePath,
+                processedImagePath = page.processedImagePath,
+                adjustmentsJson = page.adjustmentsJson,
+                language = _uiState.value.selectedLanguage
+            )
             _uiState.update { it.copy(isRunning = false, progressText = null) }
             res.onSuccess { text ->
                 _uiState.update { it.copy(editableText = text) }
@@ -101,7 +106,12 @@ class OcrViewModel(
             val lang = _uiState.value.selectedLanguage
             pageList.forEachIndexed { idx, page ->
                 _uiState.update { it.copy(progressText = "${idx + 1} / ${pageList.size}") }
-                val res = ocrEngine.recognizeTextFromFile(page.processedImagePath, lang)
+                val res = ocrEngine.recognizeTextFromPage(
+                    originalImagePath = page.originalImagePath,
+                    processedImagePath = page.processedImagePath,
+                    adjustmentsJson = page.adjustmentsJson,
+                    language = lang
+                )
                 res.onSuccess { txt ->
                     repo.saveOcrForPage(page, txt)
                     if (idx == _uiState.value.selectedPageIndex) {
@@ -131,6 +141,12 @@ class OcrViewModel(
     fun exportSearchablePdf(context: Context, doc: DocumentEntity, chooserTitle: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isRunning = true) }
+            // Ensure current text edits are persisted before embedding into PDF
+            val currentPages = repo.getPagesOnce(docId)
+            val activePage = currentPages.getOrNull(_uiState.value.selectedPageIndex)
+            if (activePage != null && _uiState.value.editableText != activePage.ocrText) {
+                repo.saveOcrForPage(activePage, _uiState.value.editableText)
+            }
             val s = container.settingsRepository.settingsFlow.first()
             val res = repo.rebuildPdfForDocument(
                 docId,

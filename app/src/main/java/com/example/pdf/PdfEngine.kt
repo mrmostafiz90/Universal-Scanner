@@ -125,7 +125,7 @@ class PdfEngine(
                     val page = PDPage(pageRect)
                     doc.addPage(page)
 
-                    val bmp = BitmapFactory.decodeFile(pageInput.imagePath)
+                    val bmp = com.example.scanner.ImageProcessor.decodeSampledBitmap(pageInput.imagePath, maxLongEdge = 2800)
                         ?: error("Invalid image at page ${idx + 1}")
 
                     try {

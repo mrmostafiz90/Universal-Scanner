@@ -184,8 +184,10 @@ fun OcrScreen(
                 modifier = Modifier.fillMaxWidth()
             )
             if (uiState.searchQuery.isNotBlank()) {
-                val matches = Regex(Regex.escape(uiState.searchQuery), RegexOption.IGNORE_CASE)
-                    .findAll(uiState.editableText).count()
+                val matches = remember(uiState.searchQuery, uiState.editableText) {
+                    Regex(Regex.escape(uiState.searchQuery), RegexOption.IGNORE_CASE)
+                        .findAll(uiState.editableText).count()
+                }
                 Text(
                     text = "$matches matches",
                     style = MaterialTheme.typography.labelSmall,

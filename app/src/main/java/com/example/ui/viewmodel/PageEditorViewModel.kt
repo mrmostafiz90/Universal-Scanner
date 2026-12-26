@@ -15,6 +15,7 @@ import com.example.scanner.DocumentEdgeDetector
 import com.example.scanner.ImageProcessor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,10 +31,12 @@ data class PageEditorUiState(
     val workingAdjustments: ImageAdjustments = ImageAdjustments(),
     val previewBitmap: Bitmap? = null,
     val originalPreviewBitmap: Bitmap? = null,
+    val cropperSourceBitmap: Bitmap? = null,
     val filterThumbnails: Map<FilterType, Bitmap> = emptyMap(),
     val isProcessing: Boolean = false,
     val isCropMode: Boolean = false,
     val isShowingOriginal: Boolean = false,
+    val isDirty: Boolean = false,
     val message: String? = null
 )
 
@@ -56,6 +59,7 @@ class PageEditorViewModel(
     val uiState: StateFlow<PageEditorUiState> = _uiState.asStateFlow()
 
     private var previewJob: Job? = null
+    private var thumbJob: Job? = null
     private var loadedPageId: String? = null
 
     fun onPagesUpdated(pageList: List<PageEntity>) {
@@ -69,6 +73,11 @@ class PageEditorViewModel(
 
     fun selectPage(index: Int, pageList: List<PageEntity>) {
         if (index !in pageList.indices) return
+        val prevPage = pageList.getOrNull(_uiState.value.currentPageIndex)
+        if (prevPage != null && _uiState.value.isDirty) {
+            val adjToSave = _uiState.value.workingAdjustments
+            viewModelScope.launch { repo.updatePageAdjustments(prevPage, adjToSave) }
+        }
         loadPage(index, pageList[index])
     }
 
@@ -76,38 +85,69 @@ class PageEditorViewModel(
         loadedPageId = page.id
         val adj = runCatching { json.decodeFromString<ImageAdjustments>(page.adjustmentsJson) }
             .getOrDefault(ImageAdjustments())
-        _uiState.update { it.copy(currentPageIndex = index, workingAdjustments = adj, isCropMode = false) }
-        renderPreview(page, adj)
+        _uiState.update {
+            it.copy(
+                currentPageIndex = index,
+                workingAdjustments = adj,
+                isCropMode = false,
+                isDirty = false,
+                cropperSourceBitmap = null
+            )
+        }
+        loadCropperSource(page)
+        renderPreview(page, adj, debounceMs = 0L)
         generateFilterStrip(page, adj)
     }
 
-    private fun renderPreview(page: PageEntity, adj: ImageAdjustments) {
+    private fun loadCropperSource(page: PageEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bmp = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 1400)
+            if (loadedPageId == page.id) {
+                _uiState.update { it.copy(cropperSourceBitmap = bmp) }
+            } else {
+                bmp?.recycle()
+            }
+        }
+    }
+
+    private fun renderPreview(page: PageEntity, adj: ImageAdjustments, debounceMs: Long = 55L) {
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
             _uiState.update { it.copy(isProcessing = true) }
             val (procBmp, origBmp) = withContext(Dispatchers.Default) {
-                val raw = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 1280)
+                val raw = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 1400)
                     ?: return@withContext null to null
-                val processed = ImageProcessor.applyAdjustments(raw, adj, 1280)
+                val processed = ImageProcessor.applyAdjustments(raw, adj, 1400)
+                // Match warp AND rotation so before/after hold compares pixel-for-pixel
                 val warpedOrig = if (adj.cropQuad.isFullFrame()) {
                     raw
                 } else {
-                    ImageProcessor.perspectiveWarp(raw, adj.cropQuad, 1280)
+                    ImageProcessor.perspectiveWarp(raw, adj.cropQuad, 1400).also {
+                        if (it !== raw) raw.recycle()
+                    }
                 }
-                processed to warpedOrig
+                val rotatedOrig = ImageProcessor.rotateBitmap(warpedOrig, adj.rotationDegrees, recycleInput = true)
+                processed to rotatedOrig
             }
-            _uiState.update {
-                it.copy(
-                    previewBitmap = procBmp,
-                    originalPreviewBitmap = origBmp,
-                    isProcessing = false
-                )
+            if (loadedPageId == page.id) {
+                _uiState.update {
+                    it.copy(
+                        previewBitmap = procBmp,
+                        originalPreviewBitmap = origBmp,
+                        isProcessing = false
+                    )
+                }
+            } else {
+                procBmp?.recycle()
+                origBmp?.recycle()
             }
         }
     }
 
     private fun generateFilterStrip(page: PageEntity, baseAdj: ImageAdjustments) {
-        viewModelScope.launch(Dispatchers.Default) {
+        thumbJob?.cancel()
+        thumbJob = viewModelScope.launch(Dispatchers.Default) {
             val tiny = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 180) ?: return@launch
             val map = linkedMapOf<FilterType, Bitmap>()
             FilterType.entries.forEach { ft ->
@@ -115,18 +155,31 @@ class PageEditorViewModel(
                 map[ft] = ImageProcessor.applyAdjustments(tiny, thumbAdj, 180)
             }
             tiny.recycle()
-            _uiState.update { it.copy(filterThumbnails = map) }
+            if (loadedPageId == page.id) {
+                _uiState.update { it.copy(filterThumbnails = map) }
+            } else {
+                map.values.forEach { it.recycle() }
+            }
         }
     }
 
-    fun updateAdjustments(page: PageEntity, transform: (ImageAdjustments) -> ImageAdjustments) {
+    fun updateAdjustments(
+        page: PageEntity,
+        debounceMs: Long = 55L,
+        transform: (ImageAdjustments) -> ImageAdjustments
+    ) {
         val next = transform(_uiState.value.workingAdjustments)
-        _uiState.update { it.copy(workingAdjustments = next) }
-        renderPreview(page, next)
+        val rotationChanged = next.rotationDegrees != _uiState.value.workingAdjustments.rotationDegrees
+        val cropChanged = next.cropQuad != _uiState.value.workingAdjustments.cropQuad
+        _uiState.update { it.copy(workingAdjustments = next, isDirty = true) }
+        renderPreview(page, next, debounceMs = debounceMs)
+        if (rotationChanged || cropChanged) {
+            generateFilterStrip(page, next)
+        }
     }
 
     fun rotate90(page: PageEntity) {
-        updateAdjustments(page) { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
+        updateAdjustments(page, debounceMs = 0L) { it.copy(rotationDegrees = (it.rotationDegrees + 90) % 360) }
     }
 
     fun toggleCropMode(enabled: Boolean) {
@@ -134,15 +187,16 @@ class PageEditorViewModel(
     }
 
     fun setCropQuad(page: PageEntity, quad: CropQuad) {
-        updateAdjustments(page) { it.copy(cropQuad = quad) }
+        val ordered = DocumentEdgeDetector.orderQuadClockwise(quad)
+        updateAdjustments(page, debounceMs = 0L) { it.copy(cropQuad = ordered) }
     }
 
     fun autoDetectCrop(page: PageEntity) {
         viewModelScope.launch(Dispatchers.Default) {
-            val raw = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 600) ?: return@launch
-            val detected = DocumentEdgeDetector.detectFromBitmap(raw).quad
+            val raw = ImageProcessor.decodeSampledBitmap(page.originalImagePath, 900) ?: return@launch
+            val detected = DocumentEdgeDetector.detectFromBitmap(raw, targetWidth = 280).quad
             raw.recycle()
-            updateAdjustments(page) { it.copy(cropQuad = detected) }
+            updateAdjustments(page, debounceMs = 0L) { it.copy(cropQuad = detected) }
         }
     }
 
@@ -150,11 +204,25 @@ class PageEditorViewModel(
         _uiState.update { it.copy(isShowingOriginal = show) }
     }
 
+    fun saveIfDirtyAndRun(page: PageEntity?, action: () -> Unit) {
+        if (page == null || !_uiState.value.isDirty) {
+            action()
+            return
+        }
+        val adj = _uiState.value.workingAdjustments
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProcessing = true) }
+            repo.updatePageAdjustments(page, adj)
+            _uiState.update { it.copy(isProcessing = false, isDirty = false) }
+            action()
+        }
+    }
+
     fun saveCurrentPageEdits(page: PageEntity, onSaved: () -> Unit = {}) {
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true) }
             val res = repo.updatePageAdjustments(page, _uiState.value.workingAdjustments)
-            _uiState.update { it.copy(isProcessing = false) }
+            _uiState.update { it.copy(isProcessing = false, isDirty = false) }
             res.onSuccess { onSaved() }
                 .onFailure { err -> _uiState.update { it.copy(message = err.message) } }
         }
@@ -168,12 +236,12 @@ class PageEditorViewModel(
                 val pAdj = runCatching { json.decodeFromString<ImageAdjustments>(p.adjustmentsJson) }
                     .getOrDefault(ImageAdjustments())
                 val merged = currentAdj.copy(
-                    cropQuad = pAdj.cropQuad,
-                    rotationDegrees = pAdj.rotationDegrees
+                    cropQuad = if (p.id == loadedPageId) currentAdj.cropQuad else pAdj.cropQuad,
+                    rotationDegrees = if (p.id == loadedPageId) currentAdj.rotationDegrees else pAdj.rotationDegrees
                 )
                 repo.updatePageAdjustments(p, merged)
             }
-            _uiState.update { it.copy(isProcessing = false, message = doneMessage) }
+            _uiState.update { it.copy(isProcessing = false, isDirty = false, message = doneMessage) }
         }
     }
 
@@ -181,7 +249,7 @@ class PageEditorViewModel(
         viewModelScope.launch {
             repo.deletePageFromDocument(page)
             loadedPageId = null
-            _uiState.update { it.copy(currentPageIndex = (it.currentPageIndex - 1).coerceAtLeast(0)) }
+            _uiState.update { it.copy(currentPageIndex = (it.currentPageIndex - 1).coerceAtLeast(0), isDirty = false) }
         }
     }
 
@@ -207,7 +275,7 @@ class PageEditorViewModel(
                 repo.updatePageAdjustments(currentPage, _uiState.value.workingAdjustments)
             }
             val res = repo.rebuildPdfForDocument(docId, options)
-            _uiState.update { it.copy(isProcessing = false) }
+            _uiState.update { it.copy(isProcessing = false, isDirty = false) }
             res.onSuccess { onExported(it.id) }
                 .onFailure { err -> _uiState.update { it.copy(message = err.message) } }
         }
